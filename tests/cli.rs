@@ -113,12 +113,11 @@ fn dry_run_up_scaffolds_and_prints_run_command() {
         stdout.contains(&format!("{}:/workspace:z", proj.path().display())),
         "project mount missing:\n{stdout}"
     );
+    // The host's ~/.pi must NOT be mounted: it would shadow the pi
+    // extensions baked into the image (e.g. the litellm provider).
     assert!(
-        stdout.contains(&format!(
-            "{}/.pi:/home/worker/.pi:z",
-            home.path().display()
-        )),
-        "pi config mount missing:\n{stdout}"
+        !stdout.contains(".pi:/home/worker/.pi"),
+        "host ~/.pi mount shadows image extensions:\n{stdout}"
     );
     assert!(stdout.contains("-w /workspace"), "stdout:\n{stdout}");
     assert!(stdout.contains("TERM="), "TERM not forwarded:\n{stdout}");
@@ -428,9 +427,10 @@ fn uid_gid_stub(dir: &Path, rootless: bool) {
 }
 
 #[test]
-fn rootless_podman_defaults_container_to_uid_zero() {
-    // Rootless podman maps only container uid 0 to the host user; the
-    // container must run as 0:0 or bind mounts (e.g. ~/.pi) are unwritable.
+fn rootless_podman_maps_host_user_to_image_worker() {
+    // Rootless podman: a keep-id userns mapping pins the host user to the
+    // image's worker uid/gid, so the container runs as the image intends and
+    // bind-mounted files stay owned by the host user.
     let proj = TempDir::new().expect("tempdir");
     let home = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
@@ -446,8 +446,8 @@ fn rootless_podman_defaults_container_to_uid_zero() {
     assert!(out.status.success(), "{}", stderr_of(out));
     let stdout = stdout_of(out.clone());
     assert!(
-        stdout.contains("--user 0:0"),
-        "rootless container not uid 0:\n{stdout}"
+        stdout.contains("--userns keep-id:uid=1001,gid=1001"),
+        "keep-id mapping missing:\n{stdout}"
     );
     // Ephemeral + attached: the session's TTY is the container's.
     assert!(
@@ -483,11 +483,12 @@ fn non_rootless_engine_uses_host_uid() {
 #[test]
 fn user_set_sandbox_uid_gid_wins() {
     // The documented escape hatch must actually work: a user-exported
-    // SANDBOX_UID/SANDBOX_GID overrides the automatic choice.
+    // SANDBOX_UID/SANDBOX_GID pair overrides the automatic choice — even
+    // under rootless podman, where it replaces the keep-id mapping.
     let proj = TempDir::new().expect("tempdir");
     let home = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
-    uid_gid_stub(bin.path(), true); // would default to 0/0
+    uid_gid_stub(bin.path(), true); // would use keep-id by default
 
     let out = ai_sandbox()
         .current_dir(proj.path())
@@ -503,6 +504,10 @@ fn user_set_sandbox_uid_gid_wins() {
     assert!(
         stdout.contains("--user 4242:4343"),
         "user override ignored:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("keep-id"),
+        "keep-id used despite explicit override:\n{stdout}"
     );
 }
 

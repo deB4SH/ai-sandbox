@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result, bail};
@@ -71,13 +71,10 @@ pub fn run() -> Result<()> {
     }
 
     let (image, custom_image) = resolve_image(cli.image.as_deref(), &slug);
-    // Rootless podman maps only container uid 0 to the host user, so the
-    // container must run as uid/gid 0 there; elsewhere use the host uid/gid.
-    // A user-exported SANDBOX_UID/SANDBOX_GID pair always overrides that.
-    let (sandbox_uid, sandbox_gid) = match user_uid_gid_override() {
-        Some(pair) => pair,
-        None => sandbox_uid_gid(engine::rootless_podman(&resolved, &path_env)),
-    };
+    // Container identity: rootless podman gets a keep-id userns mapping onto
+    // the image's worker uid/gid; everywhere else the host uid/gid. A
+    // user-exported SANDBOX_UID/SANDBOX_GID pair always overrides that.
+    let identity = identity_args(engine::rootless_podman(&resolved, &path_env));
     let ctx = Ctx {
         resolved,
         project_dir,
@@ -85,39 +82,58 @@ pub fn run() -> Result<()> {
         dry_run: cli.dry_run,
         image,
         custom_image,
-        sandbox_uid,
-        sandbox_gid,
+        identity,
         secrets,
     };
     ctx.dispatch(cli.command.unwrap_or(Command::Up { build: false }))
 }
 
-/// Default uid/gid for the sandbox container.
+/// uid/gid of the sandbox image's `worker` user (vendored pi-mage Dockerfile:
+/// `groupadd -g 1001 worker && useradd -u 1001 -g worker`).
+const WORKER_UID: &str = "1001";
+const WORKER_GID: &str = "1001";
+
+/// Engine identity arguments for the sandbox container.
 ///
-/// Rootless podman: container uid 0 is the only uid mapped to the host user,
-/// so run as 0 (namespaced root, not real root). Otherwise: the host uid/gid,
-/// so bind-mounted files stay user-owned. A user-exported SANDBOX_UID /
-/// SANDBOX_GID always wins (see `user`).
-fn sandbox_uid_gid(rootless_podman: bool) -> (String, String) {
+/// Rootless podman maps the invoking host user into the container namespace;
+/// `--userns=keep-id:uid=U,gid=G` pins that mapping to the image's `worker`
+/// uid/gid, so the container runs as the image intends (`USER worker`) and
+/// files created in bind mounts stay owned by the host user.
+///
+/// Elsewhere (docker, rootful podman) there is no user-namespace mapping to
+/// speak of, so the container runs directly as the host uid/gid, keeping
+/// bind-mounted files user-owned.
+fn identity_args(rootless_podman: bool) -> Vec<String> {
+    let uid = std::env::var("SANDBOX_UID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let gid = std::env::var("SANDBOX_GID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    identity_args_for(rootless_podman, uid, gid)
+}
+
+/// Pure identity-argument logic, split out for parallel-safe unit testing.
+///
+/// An explicitly exported SANDBOX_UID/SANDBOX_GID pair (both set) always
+/// wins: the container then runs directly as that uid/gid under every engine.
+fn identity_args_for(
+    rootless_podman: bool,
+    uid_override: Option<String>,
+    gid_override: Option<String>,
+) -> Vec<String> {
+    if let (Some(uid), Some(gid)) = (uid_override, gid_override) {
+        return vec!["--user".to_string(), format!("{uid}:{gid}")];
+    }
     if rootless_podman {
-        return ("0".to_string(), "0".to_string());
+        return vec![
+            "--userns".to_string(),
+            format!("keep-id:uid={WORKER_UID},gid={WORKER_GID}"),
+        ];
     }
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
-    (uid.to_string(), gid.to_string())
-}
-
-/// A user-exported SANDBOX_UID/SANDBOX_GID pair (both must be set and
-/// non-empty) overrides the automatic uid/gid choice — the documented
-/// escape hatch for bind-mount ownership issues.
-fn user_uid_gid_override() -> Option<(String, String)> {
-    let uid = std::env::var("SANDBOX_UID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())?;
-    let gid = std::env::var("SANDBOX_GID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())?;
-    Some((uid, gid))
+    vec!["--user".to_string(), format!("{uid}:{gid}")]
 }
 
 /// Resolve the effective sandbox image: `--image` flag, then the
@@ -153,9 +169,8 @@ struct Ctx {
     /// Whether the reference came from the user (--image or AI_SANDBOX_IMAGE),
     /// in which case `up` pulls it when missing instead of building.
     custom_image: bool,
-    /// uid/gid for the container's `--user` flag.
-    sandbox_uid: String,
-    sandbox_gid: String,
+    /// Engine identity arguments (`--userns keep-id:...` or `--user uid:gid`).
+    identity: Vec<String>,
     /// Entries from --secrets-file / AI_SANDBOX_SECRETS_FILE, forwarded into
     /// the container regardless of the allowlist (the file is the grant).
     secrets: Vec<secrets::Secret>,
@@ -203,18 +218,6 @@ impl Ctx {
         names
     }
 
-    fn ensure_pi_dir(&self) -> Result<()> {
-        if self.dry_run {
-            return Ok(());
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let pi = Path::new(&home).join(".pi");
-            std::fs::create_dir_all(&pi)
-                .with_context(|| format!("failed to create {}", pi.display()))?;
-        }
-        Ok(())
-    }
-
     /// Build the `engine run --rm` argv for the sandbox container.
     ///
     /// The container is ephemeral: `--rm` removes it as soon as the session
@@ -238,26 +241,14 @@ impl Ctx {
         if interactive {
             argv.push("-it".to_string());
         }
-        // Run so bind-mounted files stay writable: uid 0 under rootless
-        // podman (auto-detected), host uid/gid elsewhere.
-        argv.push("--user".to_string());
-        argv.push(format!("{}:{}", self.sandbox_uid, self.sandbox_gid));
-        // The project at /workspace, and persistent pi config at ~/.pi.
+        // Container identity: rootless podman maps the host user onto the
+        // image's worker uid/gid; elsewhere run as the host uid/gid.
+        argv.extend(self.identity.iter().cloned());
+        // The project at /workspace. Note: the host's ~/.pi is deliberately
+        // NOT mounted — the image ships pi extensions (e.g. the litellm
+        // provider) in /home/worker/.pi, and a bind mount would shadow them.
         argv.push("-v".to_string());
         argv.push(format!("{}:/workspace:z", self.project_dir.display()));
-        match std::env::var_os("HOME") {
-            Some(home) => {
-                argv.push("-v".to_string());
-                argv.push(format!(
-                    "{}:/home/worker/.pi:z",
-                    Path::new(&home).join(".pi").display()
-                ));
-            }
-            None => eprintln!(
-                "ai-sandbox: warning: HOME is not set — ~/.pi will not be mounted \
-                 into the sandbox"
-            ),
-        }
         argv.push("-w".to_string());
         argv.push("/workspace".to_string());
         // Stable HOME even when the uid is overridden; npm cache kept out of
@@ -324,7 +315,6 @@ impl Ctx {
 
     /// Build or pull as needed so the sandbox image is available locally.
     fn ensure_image(&self, force_build: bool) -> Result<()> {
-        self.ensure_pi_dir()?;
         let path_env = std::env::var("PATH").unwrap_or_default();
         let exists = engine::image_exists(&self.resolved, &self.image, &path_env);
         if force_build || (!self.custom_image && !exists) {
@@ -462,12 +452,47 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_uid_gid_defaults() {
-        // Rootless podman: only container uid 0 maps to the host user.
-        assert_eq!(sandbox_uid_gid(true), ("0".to_string(), "0".to_string()));
-        // Otherwise: the host uid/gid.
+    fn identity_rootless_podman_maps_host_user_to_image_worker() {
+        // The container runs as the image's USER worker via a keep-id mapping.
+        assert_eq!(
+            identity_args_for(true, None, None),
+            vec![
+                "--userns".to_string(),
+                "keep-id:uid=1001,gid=1001".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn identity_other_engines_use_host_uid() {
         let uid = unsafe { libc::getuid() }.to_string();
         let gid = unsafe { libc::getgid() }.to_string();
-        assert_eq!(sandbox_uid_gid(false), (uid, gid));
+        assert_eq!(
+            identity_args_for(false, None, None),
+            vec!["--user".to_string(), format!("{uid}:{gid}")]
+        );
+    }
+
+    #[test]
+    fn identity_explicit_override_wins() {
+        // A user-exported SANDBOX_UID/SANDBOX_GID pair overrides the automatic
+        // choice under every engine (e.g. 0/0 forces container root).
+        assert_eq!(
+            identity_args_for(true, Some("4242".into()), Some("4343".into())),
+            vec!["--user".to_string(), "4242:4343".to_string()]
+        );
+        assert_eq!(
+            identity_args_for(false, Some("0".into()), Some("0".into())),
+            vec!["--user".to_string(), "0:0".to_string()]
+        );
+    }
+
+    #[test]
+    fn identity_partial_override_falls_back_to_automatic() {
+        // Only one of the pair set: not an override, use the automatic choice.
+        let args = identity_args_for(true, Some("1".into()), None);
+        assert_eq!(args[0], "--userns");
+        let args = identity_args_for(true, None, Some("1".into()));
+        assert_eq!(args[0], "--userns");
     }
 }

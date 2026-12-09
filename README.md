@@ -56,8 +56,8 @@ A bare `ai-sandbox` is an alias for `up`.
 Every `up`/`shell`/`run` starts a fresh container with `--rm`: it is created, you are
 attached to it, and it is removed when the session ends. There is no stack to start,
 stop, or clean up — the next `up` is a completely fresh slate. What survives between
-sessions is whatever lives in mounted directories (your project, `~/.pi`), not the
-container itself.
+sessions is your project directory (the only thing mounted); pi extensions and config
+come from the image itself, so nothing in the container shadows them.
 
 `run` replaces the image's `pi` entrypoint, so `ai-sandbox run -- ls` runs `ls`, not
 `pi ls`.
@@ -140,9 +140,13 @@ eval "$(ai-sandbox completion zsh)"
 | Host                | Container             | Purpose                          |
 |---------------------|-----------------------|----------------------------------|
 | project directory   | `/workspace`          | the code you are working on      |
-| `~/.pi`             | `/home/worker/.pi`    | persistent pi config/extensions  |
 
-`~/.pi` is created if missing. Environment variables matching the allowlist below are
+That is the only mount, deliberately: the sandbox image ships pi extensions (e.g. the
+litellm provider) and config in `/home/worker/.pi`, and mounting your host `~/.pi`
+there would **shadow** them — a bind mount replaces the directory, so the image's
+extensions would disappear. `ai-sandbox` therefore never touches `~/.pi`.
+
+Environment variables matching the allowlist below are
 forwarded into the sandbox:
 
 - `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`
@@ -164,14 +168,19 @@ allow = ["FOO_*", "BAR_KEY"]   # trailing * = prefix rule
 ## Container user and rootless podman
 
 The container must run as an identity that can write to your bind-mounted files.
-`ai-sandbox` picks it automatically (passed as `run --user`):
+`ai-sandbox` picks it automatically:
 
-- **rootless podman** (the common dev setup): only container uid 0 is mapped to the
-  host user, so the container runs as uid/gid `0` — namespaced root, not real root.
-- **docker / rootful podman**: the container runs as your host uid/gid, so files
-  stay owned by you.
+- **rootless podman** (the common dev setup): the container gets
+  `--userns=keep-id:uid=1001,gid=1001` — your host user is mapped onto the image's
+  `worker` uid/gid, so the container runs as the image intends (`USER worker`) and
+  files created in bind mounts stay owned by you.
+- **docker / rootful podman**: there is no user-namespace mapping, so the container
+  runs directly as your host uid/gid (`--user`), keeping bind-mounted files
+  user-owned.
 
-A `SANDBOX_UID`/`SANDBOX_GID` you export always overrides the automatic choice:
+A `SANDBOX_UID`/`SANDBOX_GID` pair you export (both must be set) always overrides the
+automatic choice — the container then runs directly as that uid/gid under every
+engine:
 
 ```bash
 SANDBOX_UID=0 SANDBOX_GID=0 ai-sandbox up   # force container root
