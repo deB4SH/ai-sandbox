@@ -14,11 +14,7 @@ fn stub(dir: &Path, name: &str, body: &str) {
 }
 
 fn ai_sandbox() -> Command {
-    // Deterministic regardless of the ambient environment: the preflight
-    // check inspects DOCKER_HOST.
-    let mut cmd = Command::cargo_bin("ai-sandbox").expect("binary built");
-    cmd.env_remove("DOCKER_HOST");
-    cmd
+    Command::cargo_bin("ai-sandbox").expect("binary built")
 }
 
 fn stdout_of(assert: std::process::Output) -> String {
@@ -29,6 +25,13 @@ fn stderr_of(assert: std::process::Output) -> String {
     String::from_utf8_lossy(&assert.stderr).into_owned()
 }
 
+fn order_of(stdout: &str, first: &str, second: &str) -> bool {
+    match (stdout.find(first), stdout.find(second)) {
+        (Some(a), Some(b)) => a < b,
+        _ => false,
+    }
+}
+
 #[test]
 fn help_lists_subcommands_and_flags() {
     let out = ai_sandbox().arg("--help").output().expect("run");
@@ -37,11 +40,8 @@ fn help_lists_subcommands_and_flags() {
     for expected in [
         "up",
         "build",
-        "down",
         "shell",
-        "exec",
         "run",
-        "logs",
         "completion",
         "--engine",
         "--dry-run",
@@ -50,6 +50,10 @@ fn help_lists_subcommands_and_flags() {
         "--secrets-file",
     ] {
         assert!(help.contains(expected), "help missing {expected}:\n{help}");
+    }
+    // The compose-stack lifecycle commands are gone: the sandbox is ephemeral.
+    for gone in ["down", "logs"] {
+        assert!(!help.contains(gone), "help still lists {gone}:\n{help}");
     }
 }
 
@@ -87,34 +91,49 @@ fn completion_emits_scripts_without_engine() {
 }
 
 #[test]
-fn dry_run_up_scaffolds_and_prints_command() {
+fn dry_run_up_scaffolds_and_prints_run_command() {
     let proj = TempDir::new().expect("tempdir");
+    let home = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
     stub(bin.path(), "podman", "exit 0");
 
     let out = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
+        .env("HOME", home.path())
         .args(["up", "--dry-run"])
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
-    assert!(stdout.contains("podman compose"), "stdout:\n{stdout}");
+    let stdout = stdout_of(out.clone());
+    // Ephemeral, interactive container driven through the engine directly.
+    assert!(stdout.contains("podman run --rm -it"), "stdout:\n{stdout}");
+    assert!(stdout.contains("--user"), "stdout:\n{stdout}");
     assert!(
-        stdout.contains("-f .ai-sandbox/compose.yaml"),
-        "stdout:\n{stdout}"
+        stdout.contains(&format!("{}:/workspace:z", proj.path().display())),
+        "project mount missing:\n{stdout}"
     );
-    assert!(stdout.contains("up"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "{}/.pi:/home/worker/.pi:z",
+            home.path().display()
+        )),
+        "pi config mount missing:\n{stdout}"
+    );
+    assert!(stdout.contains("-w /workspace"), "stdout:\n{stdout}");
+    assert!(stdout.contains("TERM="), "TERM not forwarded:\n{stdout}");
+    assert!(
+        stdout.contains("localhost/ai-sandbox:"),
+        "default image tag missing:\n{stdout}"
+    );
 
-    // Scaffold was generated.
-    let compose_path = proj.path().join(".ai-sandbox/compose.yaml");
+    // Scaffold: Dockerfile only — compose.yaml is no longer generated.
     let dockerfile_path = proj.path().join(".ai-sandbox/Dockerfile");
-    assert!(compose_path.is_file(), "compose.yaml not scaffolded");
     assert!(dockerfile_path.is_file(), "Dockerfile not scaffolded");
-    let compose = fs::read_to_string(&compose_path).expect("read compose");
-    assert!(compose.contains("localhost/ai-sandbox:"), "{compose}");
-    assert!(compose.contains("- ../:/workspace:z"), "{compose}");
+    assert!(
+        !proj.path().join(".ai-sandbox/compose.yaml").exists(),
+        "compose.yaml should no longer be scaffolded"
+    );
     let dockerfile = fs::read_to_string(&dockerfile_path).expect("read Dockerfile");
     assert!(dockerfile.contains("ENTRYPOINT [\"pi\"]"), "{dockerfile}");
     assert!(
@@ -138,8 +157,8 @@ fn dry_run_never_overwrites_customized_scaffold() {
         .expect("run");
     assert!(first.status.success(), "{}", stderr_of(first));
 
-    let compose_path = proj.path().join(".ai-sandbox/compose.yaml");
-    fs::write(&compose_path, "# my custom edit\n").expect("modify");
+    let dockerfile_path = proj.path().join(".ai-sandbox/Dockerfile");
+    fs::write(&dockerfile_path, "# my custom edit\n").expect("modify");
 
     let second = ai_sandbox()
         .current_dir(proj.path())
@@ -149,7 +168,7 @@ fn dry_run_never_overwrites_customized_scaffold() {
         .expect("rerun");
     assert!(second.status.success(), "{}", stderr_of(second));
     assert_eq!(
-        fs::read_to_string(&compose_path).expect("read"),
+        fs::read_to_string(&dockerfile_path).expect("read"),
         "# my custom edit\n",
         "scaffold overwrote user customization"
     );
@@ -172,8 +191,70 @@ fn engine_auto_falls_back_to_docker() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out.clone());
+    assert!(stdout.contains("docker run"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("ai-sandbox: engine: docker"),
+        "engine detection not logged:\n{stdout}"
+    );
+}
+
+#[test]
+fn engine_detection_is_logged_to_stdout() {
+    let proj = TempDir::new().expect("tempdir");
+    let bin = TempDir::new().expect("tempdir");
+    stub(
+        bin.path(),
+        "podman",
+        "if [ \"$1\" = \"--version\" ]; then echo \"podman version 9.9.9\"; exit 0; fi\nexit 0",
+    );
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", bin.path())
+        .args(["up", "--dry-run"])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
     let stdout = stdout_of(out);
-    assert!(stdout.contains("docker compose"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("ai-sandbox: engine: podman"),
+        "engine not logged:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("podman version 9.9.9"),
+        "engine version not logged:\n{stdout}"
+    );
+    // No compose backend or socket machinery remains.
+    assert!(
+        !stdout.contains("compose backend") && !stdout.contains("runtime socket"),
+        "legacy detection lines still logged:\n{stdout}"
+    );
+}
+
+#[test]
+fn no_engine_errors_with_guidance() {
+    let proj = TempDir::new().expect("tempdir");
+    let bin = TempDir::new().expect("tempdir");
+    // Empty stub dir: neither podman nor docker on PATH.
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", bin.path())
+        .args(["up", "--dry-run"])
+        .output()
+        .expect("run");
+    assert!(!out.status.success(), "expected failure");
+    let stderr = stderr_of(out);
+    assert!(
+        stderr.contains("no container engine found on PATH"),
+        "stderr:\n{stderr}"
+    );
+    // Fail fast: no scaffold should be written when no engine exists.
+    assert!(
+        !proj.path().join(".ai-sandbox").exists(),
+        "scaffold created despite engine failure"
+    );
 }
 
 #[test]
@@ -193,30 +274,6 @@ fn explicit_missing_engine_errors() {
     assert!(stderr.contains("docker not found"), "stderr:\n{stderr}");
 }
 
-#[test]
-fn exec_forwards_command_after_separator() {
-    let proj = TempDir::new().expect("tempdir");
-    let bin = TempDir::new().expect("tempdir");
-    stub(bin.path(), "podman", "exit 0");
-
-    let out = ai_sandbox()
-        .current_dir(proj.path())
-        .env("PATH", bin.path())
-        .args(["exec", "--dry-run", "--", "printenv", "FOO"])
-        .output()
-        .expect("run");
-    assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
-    assert!(
-        stdout.contains("exec -T sandbox printenv FOO"),
-        "stdout:\n{stdout}"
-    );
-    assert!(
-        !stdout.contains("--"),
-        "separator leaked into command:\n{stdout}"
-    );
-}
-
 /// Stub engine where local image lookups fail (nothing pulled/built yet),
 /// while every other subcommand succeeds.
 fn stub_engine_image_missing(dir: &Path) {
@@ -225,13 +282,6 @@ fn stub_engine_image_missing(dir: &Path) {
         "podman",
         "if [ \"$1\" = image ]; then exit 1; fi\nexit 0",
     );
-}
-
-fn order_of(stdout: &str, first: &str, second: &str) -> bool {
-    match (stdout.find(first), stdout.find(second)) {
-        (Some(a), Some(b)) => a < b,
-        _ => false,
-    }
 }
 
 #[test]
@@ -252,10 +302,10 @@ fn custom_image_flag_pulls_when_not_local() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(
-        order_of(&stdout, "pull", "up"),
-        "expected pull before up:\n{stdout}"
+        order_of(&stdout, "pull", "run"),
+        "expected pull before run:\n{stdout}"
     );
     assert!(
         !stdout.contains("build"),
@@ -280,10 +330,10 @@ fn image_env_var_pulls_when_not_local() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(
-        order_of(&stdout, "pull", "up"),
-        "expected pull before up:\n{stdout}"
+        order_of(&stdout, "pull", "run"),
+        "expected pull before run:\n{stdout}"
     );
 }
 
@@ -300,10 +350,14 @@ fn default_image_builds_when_missing() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(
-        order_of(&stdout, "build", "up"),
-        "expected build before up:\n{stdout}"
+        order_of(&stdout, "build", "run"),
+        "expected build before run:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("-f .ai-sandbox/Dockerfile"),
+        "build not using scaffolded Dockerfile:\n{stdout}"
     );
     assert!(
         !stdout.contains("pull"),
@@ -330,14 +384,14 @@ fn custom_image_skips_build_when_present_locally() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(!stdout.contains("build"), "unexpected build:\n{stdout}");
     assert!(!stdout.contains("pull"), "unexpected pull:\n{stdout}");
-    assert!(stdout.contains("up"), "stdout:\n{stdout}");
+    assert!(stdout.contains("run"), "stdout:\n{stdout}");
 }
 
 #[test]
-fn docker_host_missing_socket_blocked_with_hint() {
+fn build_subcommand_uses_scaffolded_dockerfile() {
     let proj = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
     stub(bin.path(), "podman", "exit 0");
@@ -345,59 +399,30 @@ fn docker_host_missing_socket_blocked_with_hint() {
     let out = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
-        .env(
-            "DOCKER_HOST",
-            "unix:///nonexistent-ai-sandbox-test/podman.sock",
-        )
-        .args(["up", "--dry-run"])
-        .output()
-        .expect("run");
-    assert!(!out.status.success(), "expected failure");
-    let stderr = stderr_of(out);
-    assert!(stderr.contains("DOCKER_HOST"), "stderr:\n{stderr}");
-    assert!(stderr.contains("podman.socket"), "stderr:\n{stderr}");
-    assert!(
-        stderr.contains("systemctl --user enable --now podman.socket"),
-        "stderr:\n{stderr}"
-    );
-    // Fail fast: no scaffold should be written when the environment is broken.
-    assert!(
-        !proj.path().join(".ai-sandbox").exists(),
-        "scaffold created despite preflight failure"
-    );
-}
-
-#[test]
-fn without_docker_host_no_false_positive() {
-    let proj = TempDir::new().expect("tempdir");
-    let bin = TempDir::new().expect("tempdir");
-    stub(bin.path(), "podman", "exit 0");
-
-    let out = ai_sandbox()
-        .current_dir(proj.path())
-        .env("PATH", bin.path())
-        .args(["up", "--dry-run"])
+        .args(["build", "--no-cache", "--dry-run"])
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
-    assert!(stdout.contains("podman compose"), "stdout:\n{stdout}");
+    let stdout = stdout_of(out.clone());
     assert!(
-        proj.path().join(".ai-sandbox/compose.yaml").is_file(),
-        "scaffold missing"
+        stdout.contains("podman build --no-cache -t localhost/ai-sandbox:"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("-f .ai-sandbox/Dockerfile .ai-sandbox"),
+        "stdout:\n{stdout}"
     );
 }
 
-/// Stub podman that reports rootless-ness via `podman info`, reports the
-/// container as running for `inspect`, and echoes the SANDBOX_UID/SANDBOX_GID
-/// it was started with on any `compose` invocation.
+/// Stub podman that reports rootless-ness via `podman info`, confirms the
+/// image is present, and echoes the argv of any `run` invocation.
 fn uid_gid_stub(dir: &Path, rootless: bool) {
     let info = if rootless { "true" } else { "false" };
     stub(
         dir,
         "podman",
         &format!(
-            "case \"$1\" in\n  info) echo {info} ;;\n  inspect) echo running ;;\n  compose) echo \"SANDBOX_UID=$SANDBOX_UID SANDBOX_GID=$SANDBOX_GID\" ;;\n  image) exit 0 ;;\nesac\nexit 0"
+            "case \"$1\" in\n  info) echo {info} ;;\n  image) exit 0 ;;\n  *) echo \"RUN-ARGS: $*\" ;;\nesac\nexit 0"
         ),
     );
 }
@@ -419,10 +444,15 @@ fn rootless_podman_defaults_container_to_uid_zero() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(
-        stdout.contains("SANDBOX_UID=0 SANDBOX_GID=0"),
-        "stdout:\n{stdout}"
+        stdout.contains("--user 0:0"),
+        "rootless container not uid 0:\n{stdout}"
+    );
+    // Ephemeral + attached: the session's TTY is the container's.
+    assert!(
+        stdout.contains("RUN-ARGS: run --rm -it"),
+        "not an ephemeral attached run:\n{stdout}"
     );
 }
 
@@ -443,10 +473,10 @@ fn non_rootless_engine_uses_host_uid() {
     assert!(out.status.success(), "{}", stderr_of(out));
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(
-        stdout.contains(&format!("SANDBOX_UID={uid} SANDBOX_GID={gid}")),
-        "stdout:\n{stdout}"
+        stdout.contains(&format!("--user {uid}:{gid}")),
+        "host uid/gid not used:\n{stdout}"
     );
 }
 
@@ -469,71 +499,15 @@ fn user_set_sandbox_uid_gid_wins() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(
-        stdout.contains("SANDBOX_UID=4242 SANDBOX_GID=4343"),
-        "stdout:\n{stdout}"
+        stdout.contains("--user 4242:4343"),
+        "user override ignored:\n{stdout}"
     );
 }
 
 #[test]
-fn up_starts_detached_then_attaches_natively() {
-    // `up` must not rely on the compose backend's attach path: it starts the
-    // stack detached and attaches through the engine directly.
-    let proj = TempDir::new().expect("tempdir");
-    let bin = TempDir::new().expect("tempdir");
-    stub(bin.path(), "podman", "exit 0");
-
-    let out = ai_sandbox()
-        .current_dir(proj.path())
-        .env("PATH", bin.path())
-        .args(["up", "--dry-run"])
-        .output()
-        .expect("run");
-    assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
-    assert!(stdout.contains("up -d"), "missing detached up:\n{stdout}");
-    assert!(
-        stdout.contains("podman attach ai-sandbox-"),
-        "missing native attach:\n{stdout}"
-    );
-    assert!(
-        order_of(&stdout, "up -d", "podman attach"),
-        "expected up -d before attach:\n{stdout}"
-    );
-}
-
-#[test]
-fn up_attaches_after_detached_up_succeeds() {
-    // Non-dry-run: compose up -d runs, the container reports running, and the
-    // engine-native attach is what the user interacts with.
-    let proj = TempDir::new().expect("tempdir");
-    let home = TempDir::new().expect("tempdir");
-    let bin = TempDir::new().expect("tempdir");
-    stub(
-        bin.path(),
-        "podman",
-        "case \"$1\" in\n  info) echo true ;;\n  inspect) echo running ;;\n  compose) echo COMPOSE-RAN ;;\n  image) exit 0 ;;\n  attach) echo ATTACHED ;;\nesac\nexit 0",
-    );
-
-    let out = ai_sandbox()
-        .current_dir(proj.path())
-        .env("PATH", bin.path())
-        .env("HOME", home.path())
-        .args(["up"])
-        .output()
-        .expect("run");
-    assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
-    assert!(stdout.contains("ATTACHED"), "stdout:\n{stdout}");
-    assert!(
-        order_of(&stdout, "COMPOSE-RAN", "ATTACHED"),
-        "expected compose up before attach:\n{stdout}"
-    );
-}
-
-#[test]
-fn shell_starts_stack_and_uses_native_exec() {
+fn shell_runs_ephemeral_container_with_bash() {
     let proj = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
     stub(bin.path(), "podman", "exit 0");
@@ -545,49 +519,39 @@ fn shell_starts_stack_and_uses_native_exec() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
-    assert!(stdout.contains("up -d"), "missing detached up:\n{stdout}");
+    let stdout = stdout_of(out.clone());
+    assert!(stdout.contains("podman run --rm -it"), "stdout:\n{stdout}");
     assert!(
-        stdout.contains("podman exec -it ai-sandbox-") && stdout.contains("bash"),
-        "missing native exec:\n{stdout}"
+        stdout.contains("--entrypoint bash"),
+        "shell did not override the pi entrypoint:\n{stdout}"
     );
 }
 
 #[test]
-fn up_reports_early_container_exit_with_logs() {
-    // If the entrypoint dies before the container is ready (e.g. a bind-mount
-    // permission error), `up` must surface the logs instead of attaching to a
-    // dead container or hanging.
+fn run_replaces_entrypoint_for_one_shot_commands() {
     let proj = TempDir::new().expect("tempdir");
-    let home = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
-    stub(
-        bin.path(),
-        "podman",
-        "case \"$1\" in\n  info) echo true ;;\n  inspect) echo exited ;;\n  compose) echo LOGS-OUTPUT ;;\n  image) exit 0 ;;\nesac\nexit 0",
-    );
+    stub(bin.path(), "podman", "exit 0");
 
     let out = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
-        .env("HOME", home.path())
-        .args(["up"])
+        .args(["run", "--dry-run", "--", "printenv", "FOO"])
         .output()
         .expect("run");
-    assert!(!out.status.success(), "expected failure");
-    let stderr = stderr_of(out.clone());
+    assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out.clone());
     assert!(
-        stderr.contains("exited before becoming ready"),
-        "stderr:\n{stderr}"
-    );
-    let stdout = stdout_of(out);
-    assert!(
-        stdout.contains("LOGS-OUTPUT"),
-        "logs not surfaced:\n{stdout}"
+        stdout.contains("--entrypoint printenv"),
+        "entrypoint not replaced:\n{stdout}"
     );
     assert!(
-        !stdout.contains("ATTACHED"),
-        "must not attach to a dead container:\n{stdout}"
+        order_of(&stdout, "printenv", "FOO"),
+        "command order wrong:\n{stdout}"
+    );
+    assert!(
+        !stdout.split_whitespace().any(|token| token == "--"),
+        "separator leaked into command:\n{stdout}"
     );
 }
 
@@ -598,22 +562,13 @@ fn secrets_file(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
     path
 }
 
-/// Stub-dir PATH plus the system tools (cat, …) stubs may exec.
-fn system_path_with(stub_dir: &Path) -> String {
-    format!("{}:/usr/bin:/bin", stub_dir.display())
-}
-
-/// Stub podman that, on any `compose` call, echoes one env var and cats the
-/// runtime override file (if passed) so tests can assert what the backend saw.
-/// Tests using it must put /usr/bin:/bin on PATH: the stub execs `cat`.
-fn compose_probe_stub(dir: &Path, var: &str) {
-    stub(
-        dir,
-        "podman",
-        &format!(
-            "case \"$1\" in\n  info) echo true ;;\n  inspect) echo running ;;\n  image) exit 0 ;;\n  compose)\n    echo \"SEEN=${var}\"\n    for a in \"$@\"; do\n      case \"$a\" in\n        *env.yaml) cat \"$a\" ;;\n      esac\n    done\n    ;;\n  attach) exit 0 ;;\nesac\nexit 0"
-        ),
+/// Stub podman that, on any `run` call, echoes one environment variable and
+/// the full argv it received.
+fn env_echo_stub(dir: &Path, var: &str) {
+    let body = format!(
+        "case \"$1\" in\n  info) echo false ;;\n  image) exit 0 ;;\n  run)\n    echo \"SEEN=${{{var}:-unset}}\"\n    echo \"RUN-ARGS: $*\"\n    ;;\nesac\nexit 0"
     );
+    stub(dir, "podman", &body);
 }
 
 #[test]
@@ -621,7 +576,7 @@ fn secrets_file_forwarded_to_container_without_touching_disk() {
     let proj = TempDir::new().expect("tempdir");
     let home = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
-    compose_probe_stub(bin.path(), "MY_SECRET");
+    env_echo_stub(bin.path(), "MY_SECRET");
     let secrets = secrets_file(
         proj.path(),
         "secrets.env",
@@ -630,7 +585,7 @@ fn secrets_file_forwarded_to_container_without_touching_disk() {
 
     let out = ai_sandbox()
         .current_dir(proj.path())
-        .env("PATH", system_path_with(bin.path()))
+        .env("PATH", bin.path())
         .env("HOME", home.path())
         .args(["--secrets-file"])
         .arg(&secrets)
@@ -638,23 +593,22 @@ fn secrets_file_forwarded_to_container_without_touching_disk() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
-    // The container received the value through interpolation...
+    let stdout = stdout_of(out.clone());
+    // The engine child resolved the value from its environment...
     assert!(
         stdout.contains("SEEN=s3cr3t-value"),
         "value not forwarded:\n{stdout}"
     );
-    // ...the override file only references it via ${KEY:-}...
+    // ...via the name-only `-e NAME` form (never `NAME=value` in argv)...
     assert!(
-        stdout.contains("MY_SECRET: ${MY_SECRET:-}"),
-        "override file missing interpolation:\n{stdout}"
+        stdout.contains("-e MY_SECRET") && !stdout.contains("MY_SECRET=s3cr3t"),
+        "value leaked into argv:\n{stdout}"
     );
-    // ...and the raw value appears exactly once in the output: the stub's
-    // echo of the resolved env — never inside the on-disk override YAML.
+    // ...and the raw value appears exactly once in all output.
     assert_eq!(
         stdout.matches("s3cr3t-value").count(),
         1,
-        "raw value leaked to disk:\n{stdout}"
+        "raw value leaked somewhere:\n{stdout}"
     );
 }
 
@@ -678,14 +632,15 @@ fn secrets_file_names_listed_in_dry_run_without_values() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stderr = stderr_of(out);
+    let stderr = stderr_of(out.clone());
     assert!(
         stderr.contains("MY_SECRET") && stderr.contains("ANOTHER"),
         "names not announced:\n{stderr}"
     );
+    let all = format!("{}{stderr}", stdout_of(out));
     assert!(
-        !stderr.contains("s3cr3t-value") && !stderr.contains("also-secret"),
-        "values leaked into dry-run output:\n{stderr}"
+        !all.contains("s3cr3t-value") && !all.contains("also-secret"),
+        "values leaked into dry-run output:\n{all}"
     );
 }
 
@@ -789,14 +744,14 @@ fn secrets_file_wins_over_host_env_on_collision() {
     let proj = TempDir::new().expect("tempdir");
     let home = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
-    compose_probe_stub(bin.path(), "LITELLM_API_KEY");
+    env_echo_stub(bin.path(), "LITELLM_API_KEY");
     // LITELLM_* is in the default allowlist, so the host env var would
     // normally be forwarded; the secrets file is the more specific source.
     let secrets = secrets_file(proj.path(), "secrets.env", "LITELLM_API_KEY=file-value\n");
 
     let out = ai_sandbox()
         .current_dir(proj.path())
-        .env("PATH", system_path_with(bin.path()))
+        .env("PATH", bin.path())
         .env("HOME", home.path())
         .env("LITELLM_API_KEY", "host-value")
         .args(["--secrets-file"])
@@ -805,18 +760,14 @@ fn secrets_file_wins_over_host_env_on_collision() {
         .output()
         .expect("run");
     assert!(out.status.success(), "{}", stderr_of(out));
-    let stdout = stdout_of(out);
+    let stdout = stdout_of(out.clone());
     assert!(
         stdout.contains("SEEN=file-value"),
         "secrets file did not win:\n{stdout}"
     );
     assert_eq!(
-        // One override line for the colliding name (the key appears twice per
-        // line: as the YAML key and inside the ${KEY:-} interpolation).
-        stdout
-            .matches("      LITELLM_API_KEY: ${LITELLM_API_KEY:-}\n")
-            .count(),
+        stdout.matches("-e LITELLM_API_KEY").count(),
         1,
-        "duplicate override entry:\n{stdout}"
+        "duplicate forward entry:\n{stdout}"
     );
 }

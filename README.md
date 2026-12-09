@@ -1,19 +1,34 @@
 # ai-sandbox
 
-A Rust CLI that runs the [pi-mage](https://github.com/deB4SH/pi-mage) pi-agent sandbox from
-any project directory using **podman** or **docker compose**.
+A Rust CLI that runs the [pi-mage](https://github.com/deB4SH/pi-mage) pi-agent sandbox
+from any project directory using **podman** or **docker**.
 
-On first use, `ai-sandbox` scaffolds a `.ai-sandbox/` directory in the current working
-directory containing a `compose.yaml` and the pi-mage `Dockerfile` (vendored, embedded in
-the binary). The sandbox runs the [pi coding agent](https://github.com/earendil-works/pi)
-as a non-root `worker` user with the project mounted at `/workspace`.
+On every run `ai-sandbox` detects the container CLI on your system and logs what it
+found to the console. It then starts an **ephemeral** sandbox container — your project
+is mounted at `/workspace` and the container is removed as soon as the session ends —
+and connects to it, so you land straight in the [pi coding agent](https://github.com/earendil-works/pi)
+TUI. On first use it scaffolds `.ai-sandbox/Dockerfile` (the pi-mage Dockerfile,
+vendored and embedded in the binary) for building the sandbox image locally.
 
 ## Requirements
 
-- [podman](https://podman.io) or [docker](https://docker.com)
-- A compose backend: the `compose` plugin (`docker compose` / `podman compose`), or the
-  standalone `podman-compose` / `docker-compose`.
+- [podman](https://podman.io) or [docker](https://docker.com) CLI on PATH.
+- A real terminal (the sandbox attaches to your TTY so the pi TUI works).
 - Rust toolchain (only to build from source).
+
+No compose backend, no Docker-API socket, no daemon management: `ai-sandbox` drives
+the detected CLI's own `run`, `build`, and `pull` commands directly.
+
+## Engine detection
+
+Before anything else, `ai-sandbox` looks for `podman` then `docker` on PATH (pin
+either with `--engine`) and logs the result:
+
+```text
+ai-sandbox: engine: podman (/usr/bin/podman) — podman version 5.99.0
+```
+
+If neither CLI is found it stops with an error before touching your project.
 
 ## Quickstart
 
@@ -21,34 +36,35 @@ as a non-root `worker` user with the project mounted at `/workspace`.
 cargo install --path .   # or: cargo build --release
 
 cd my-project
-ai-sandbox up            # builds/pulls the image, starts the stack, attaches to the pi TUI
+ai-sandbox up            # ensure image, start an ephemeral container, attach to the pi TUI
 ```
 
-Other commands:
+Commands:
 
 ```text
-ai-sandbox up [--build]        # ensure image, start stack detached, attach to pi natively
+ai-sandbox up [--build]        # ensure image, start an ephemeral container attached to pi
 ai-sandbox build [--no-cache]  # (re)build the sandbox image
-ai-sandbox down [--purge]      # stop/remove the stack (--purge also removes volumes)
-ai-sandbox shell               # start the stack if needed, shell in it via native exec
-ai-sandbox exec -- <cmd>...    # run <cmd> in the running stack (non-TTY)
+ai-sandbox shell               # ephemeral container with a bash shell instead of pi
 ai-sandbox run -- <cmd>...     # one-shot <cmd> in an ephemeral container
-ai-sandbox logs [-f]           # sandbox logs
 ai-sandbox completion <shell>  # bash | zsh | fish | elvish | powershell
 ```
 
-`up` and `shell` deliberately avoid the compose backend's attach path: some
-combinations (e.g. `podman compose` delegating to docker-compose over the
-podman socket) do not stream a long-running container's TTY, leaving the
-terminal empty until Ctrl+C. Instead they run `compose up -d`, wait for the
-container (dumping logs if the entrypoint died), then attach with the engine's
-own `attach`/`exec`, which streams the TTY reliably. Detach from an attached
-session with Ctrl+P Ctrl+Q — the stack keeps running; `up` again re-attaches.
-
-Global flags: `--engine auto|podman|docker` (default `auto`: podman first, then docker),
-`--dry-run` (print resolved commands instead of executing), `--project-dir DIR`,
-`--image REF` (see below), `--secrets-file PATH` (see below).
 A bare `ai-sandbox` is an alias for `up`.
+
+### Ephemeral by design
+
+Every `up`/`shell`/`run` starts a fresh container with `--rm`: it is created, you are
+attached to it, and it is removed when the session ends. There is no stack to start,
+stop, or clean up — the next `up` is a completely fresh slate. What survives between
+sessions is whatever lives in mounted directories (your project, `~/.pi`), not the
+container itself.
+
+`run` replaces the image's `pi` entrypoint, so `ai-sandbox run -- ls` runs `ls`, not
+`pi ls`.
+
+Global flags: `--engine auto|podman|docker` (default `auto`: podman first, then
+docker), `--dry-run` (print resolved commands instead of executing), `--project-dir
+DIR`, `--image REF` (see below), `--secrets-file PATH` (see below).
 
 ## Choosing the sandbox image
 
@@ -96,10 +112,9 @@ Details:
   still applies to variables taken from the host environment.
 - On a name collision, the file's value wins over a same-named host environment
   variable (it is the more specific, user-chosen source).
-- Values are passed to the compose backend through the container process
-  environment; `ai-sandbox` never writes them to disk — the runtime override
-  file it generates contains only `${KEY:-}` interpolations, and dry-run output
-  lists names only.
+- Values are handed to the container engine through the child process environment
+  and passed as name-only `-e NAME` flags; they never appear in the engine's argv
+  and are never written to disk. `--dry-run` lists names only.
 - Relative paths resolve against the project directory. A missing file or a
   malformed line fails fast (with the line number) before anything is scaffolded.
 - Keep the file `chmod 600` and out of version control; treat it like an SSH key.
@@ -149,12 +164,12 @@ allow = ["FOO_*", "BAR_KEY"]   # trailing * = prefix rule
 ## Container user and rootless podman
 
 The container must run as an identity that can write to your bind-mounted files.
-`ai-sandbox` picks it automatically:
+`ai-sandbox` picks it automatically (passed as `run --user`):
 
 - **rootless podman** (the common dev setup): only container uid 0 is mapped to the
   host user, so the container runs as uid/gid `0` — namespaced root, not real root.
-- **docker / rootful podman**: the container runs as your host uid/gid, injected as
-  `SANDBOX_UID`/`SANDBOX_GID`, so files stay owned by you.
+- **docker / rootful podman**: the container runs as your host uid/gid, so files
+  stay owned by you.
 
 A `SANDBOX_UID`/`SANDBOX_GID` you export always overrides the automatic choice:
 
@@ -166,39 +181,31 @@ SANDBOX_UID=$(id -u) SANDBOX_GID=$(id -g) ai-sandbox up   # force host uid
 If files created inside the sandbox come back root- or nobody-owned, adjust your
 `/etc/subuid` / `/etc/subgid` ranges, or pin the uid/gid explicitly as above.
 
-The scaffold is never overwritten: edit `.ai-sandbox/compose.yaml` freely and
+## The scaffold
+
+The scaffold is never overwritten: edit `.ai-sandbox/Dockerfile` freely and
 `ai-sandbox` will keep using your version. Delete `.ai-sandbox/` to regenerate
-defaults. (Scaffolds generated before the TERM-forwarding fix print a note;
-delete `.ai-sandbox/` to pick up the fix — TUIs like pi need `TERM` inside the
-container, which compose does not forward on its own.)
+defaults. Older versions of `ai-sandbox` also generated a `compose.yaml`; it is no
+longer used — if you find one, it is safe to delete (the CLI prints a note).
 
 ## Troubleshooting
 
-**`Cannot connect to the Docker daemon at unix:///run/user/$UID/podman/podman.sock`**
+**`no container engine found on PATH; install podman or docker`**
 
-Your `DOCKER_HOST` points at podman's Docker-compatible API socket, but the podman
-socket service is not running. This is common when `podman compose` delegates to
-`docker-compose` ("Executing external compose provider …"), which then needs that
-endpoint. Fix:
+Neither CLI is on PATH. Install one of them, or pin the other with `--engine`.
 
-```bash
-systemctl --user enable --now podman.socket
-```
+**`the input device is not a TTY` / the pi TUI never appears**
 
-`ai-sandbox` checks this up front and prints the same guidance (plus alternatives)
-as soon as it resolves the engine, before running anything.
+The sandbox attaches to your terminal (`run -it`). Run `ai-sandbox` from an
+interactive terminal, not from a script or a pipe.
 
-**The pi TUI never appears / console stays empty until Ctrl+C**
+**Bind mounts come back root- or nobody-owned**
 
-The compose backend's attach path isn't streaming the container's TTY (a known
-weak spot when `podman compose` delegates to docker-compose over the podman
-socket). Current `ai-sandbox` versions bypass this: `up`/`shell` start the stack
-detached and attach through the engine natively. If you see this anyway, make
-sure your scaffold forwards `TERM` (delete `.ai-sandbox/` to regenerate).
+See [Container user and rootless podman](#container-user-and-rootless-podman).
 
 ## Attribution
 
 The sandbox `Dockerfile` is vendored from
-[deB4SH/pi-mage](https://github.com/deB4SH/pi-mage) (fetched 2026-12-06) and embedded in
-this binary; the copy written into your project carries the same provenance header. The
-upstream repository does not include a LICENSE file.
+[deB4SH/pi-mage](https://github.com/deB4SH/pi-mage) (fetched 2026-12-06) and embedded
+in this binary; the copy written into your project carries the same provenance
+header. The upstream repository does not include a LICENSE file.

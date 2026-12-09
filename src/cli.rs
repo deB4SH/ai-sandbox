@@ -6,12 +6,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "ai-sandbox",
     version,
-    about = "Run the pi-mage pi-agent sandbox via podman or docker compose",
-    long_about = "ai-sandbox scaffolds a .ai-sandbox/ compose stack in the current \
-directory and drives the pi-mage pi-agent sandbox image with podman or docker compose."
+    about = "Run the pi coding agent in an ephemeral podman or docker container",
+    long_about = "ai-sandbox detects the podman or docker CLI on your system and \
+runs the pi-mage pi-agent sandbox as an ephemeral container: the project is mounted \
+at /workspace and a fresh container is removed when the session ends."
 )]
 pub struct Cli {
-    /// Container engine to drive the sandbox stack
+    /// Container engine to drive the sandbox (default: auto-detect)
     #[arg(long, value_enum, value_name = "ENGINE", global = true)]
     pub engine: Option<EngineArg>,
 
@@ -51,7 +52,7 @@ pub enum EngineArg {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Ensure the image exists, then start the sandbox attached to the pi TUI
+    /// Ensure the image exists, then start an ephemeral sandbox attached to the pi TUI
     Up {
         /// Force a rebuild of the sandbox image
         #[arg(long)]
@@ -63,31 +64,14 @@ pub enum Command {
         #[arg(long)]
         no_cache: bool,
     },
-    /// Stop and remove the sandbox stack
-    Down {
-        /// Also remove named volumes
-        #[arg(long)]
-        purge: bool,
-    },
-    /// Open a shell in an ephemeral sandbox container
+    /// Open an interactive shell in an ephemeral sandbox container
     Shell,
-    /// Run a command in the running sandbox stack (non-TTY)
-    Exec {
-        /// Command and arguments to run inside the sandbox
-        #[arg(trailing_var_arg = true, required = true)]
-        cmd: Vec<String>,
-    },
     /// Run a one-shot command in an ephemeral sandbox container
+    /// (replaces the image's pi entrypoint)
     Run {
         /// Command and arguments to run inside the sandbox
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
-    },
-    /// Show sandbox logs
-    Logs {
-        /// Follow log output
-        #[arg(short, long)]
-        follow: bool,
     },
     /// Generate a shell completion script
     Completion {
