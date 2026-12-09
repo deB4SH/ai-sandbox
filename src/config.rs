@@ -18,22 +18,37 @@ const DEFAULT_ENV_ALLOW: &[&str] = &[
     "LITELLM_*",
 ];
 
+/// Default host `~/.pi/agent` subdirectory names mounted into the sandbox
+/// when `[pi] host_mount` / `--enable-pi-host-mount` is set. Empty by
+/// default: the sandbox uses only the image's bundled pi config.
+const DEFAULT_PI_HOST_MOUNT: &[&str] = &[];
+
 #[derive(Debug)]
 pub struct Config {
     pub engine: Option<EngineArg>,
     /// Merged allowlist: defaults plus any `.ai-sandbox/config.toml` extras.
     pub env_allow: Vec<String>,
+    /// Names of `~/.pi/agent` subdirectories (e.g. `sessions`, `extensions`)
+    /// to mount into the sandbox; empty disables the mounts. The
+    /// `--enable-pi-host-mount` flag overrides a non-empty list.
+    pub pi_host_mount: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConfigFile {
     engine: Option<String>,
     env: Option<EnvSection>,
+    pi: Option<PiSection>,
 }
 
 #[derive(Debug, Deserialize)]
 struct EnvSection {
     allow: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PiSection {
+    host_mount: Option<Vec<String>>,
 }
 
 impl Config {
@@ -44,6 +59,7 @@ impl Config {
         let mut cfg = Config {
             engine: None,
             env_allow: DEFAULT_ENV_ALLOW.iter().map(|s| s.to_string()).collect(),
+            pi_host_mount: DEFAULT_PI_HOST_MOUNT.iter().map(|s| s.to_string()).collect(),
         };
         let path = project_dir.join(SANDBOX_DIR).join("config.toml");
         if path.is_file() {
@@ -57,6 +73,9 @@ impl Config {
             if let Some(allow) = parsed.env.and_then(|env| env.allow) {
                 cfg.env_allow.extend(allow);
             }
+            if let Some(host_mount) = parsed.pi.and_then(|pi| pi.host_mount) {
+                cfg.pi_host_mount = parse_pi_host_mount(&host_mount, &path)?;
+            }
         }
         Ok(cfg)
     }
@@ -65,6 +84,35 @@ impl Config {
     pub fn env_allowed(&self, name: &str) -> bool {
         self.env_allow.iter().any(|rule| rule_matches(rule, name))
     }
+}
+
+/// Validate and normalize a configured list of `~/.pi/agent` subdirectory
+/// names (e.g. `sessions`, `extensions`).
+///
+/// Entries are plain names — the paths are always anchored at
+/// `~/.pi/agent/<name>` on the host and `/home/worker/.pi/agent/<name>` in
+/// the container — so anything containing a path separator or `..` is
+/// rejected.
+fn parse_pi_host_mount(entries: &[String], path: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            bail!("empty pi host-mount name in {}", path.display());
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') {
+            bail!(
+                "invalid pi host-mount name `{trimmed}` in {} \
+(eexpected a plain name like `sessions`; the path ~/.pi/agent/<name> is built automatically)",
+                path.display()
+            );
+        }
+        if trimmed == "." || trimmed == ".." {
+            bail!("invalid pi host-mount name `{trimmed}` in {}", path.display());
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
 }
 
 fn parse_engine(value: &str) -> Result<EngineArg> {
@@ -119,6 +167,54 @@ mod tests {
         assert!(cfg.env_allowed("BAR_KEY"));
         assert!(cfg.env_allowed("ANTHROPIC_API_KEY")); // defaults kept
         assert!(!cfg.env_allowed("BAZ"));
+    }
+
+    #[test]
+    fn pi_defaults_to_no_host_mounts() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = Config::load(dir.path()).expect("load");
+        assert!(cfg.pi_host_mount.is_empty());
+    }
+
+    #[test]
+    fn pi_config_sets_host_mount_names() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join(SANDBOX_DIR)).expect("mkdir");
+        fs::write(
+            dir.path().join(SANDBOX_DIR).join("config.toml"),
+            "[pi]\nhost_mount = [\"sessions\", \"extensions\", \"themes\"]\n",
+        )
+        .expect("write config");
+        let cfg = Config::load(dir.path()).expect("load");
+        assert_eq!(
+            cfg.pi_host_mount,
+            vec![
+                "sessions".to_string(),
+                "extensions".to_string(),
+                "themes".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_pi_host_mount_names_error() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join(SANDBOX_DIR)).expect("mkdir");
+        for bad in ["/absolute", "agent/extensions", "../etc", "", ".", ".."] {
+            fs::write(
+                dir.path().join(SANDBOX_DIR).join("config.toml"),
+                format!("[pi]\nhost_mount = [\"{bad}\"]\n"),
+            )
+            .expect("write config");
+            let err = Config::load(dir.path())
+                .expect_err("should fail")
+                .to_string();
+            assert!(
+                err.contains("invalid pi host-mount name")
+                    || err.contains("empty pi host-mount name"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

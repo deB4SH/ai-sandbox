@@ -48,6 +48,7 @@ fn help_lists_subcommands_and_flags() {
         "--project-dir",
         "--image",
         "--secrets-file",
+        "--enable-pi-host-mount",
     ] {
         assert!(help.contains(expected), "help missing {expected}:\n{help}");
     }
@@ -774,5 +775,142 @@ fn secrets_file_wins_over_host_env_on_collision() {
         stdout.matches("-e LITELLM_API_KEY").count(),
         1,
         "duplicate forward entry:\n{stdout}"
+    );
+}
+fn sandbox_setup() -> (TempDir, TempDir, TempDir) {
+    let proj = TempDir::new().expect("tempdir");
+    let home = TempDir::new().expect("tempdir");
+    let bin = TempDir::new().expect("tempdir");
+    stub(bin.path(), "podman", "exit 0");
+    (proj, home, bin)
+}
+
+#[test]
+fn enable_pi_host_mount_flag_mounts_existing_agent_dirs_only() {
+    let (proj, home, bin) = sandbox_setup();
+    fs::create_dir_all(home.path().join(".pi/agent/extensions")).expect("mkdir");
+    // sessions and themes deliberately absent -> skipped silently.
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", bin.path())
+        .env("HOME", home.path())
+        .args([
+            "--enable-pi-host-mount",
+            "sessions,extensions,themes",
+            "up",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out.clone());
+    assert!(
+        stdout.contains(&format!(
+            "-v {}/.pi/agent/extensions:/home/worker/.pi/agent/extensions:z",
+            home.path().display()
+        )),
+        "extensions mount missing:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("/home/worker/.pi/agent/sessions")
+            && !stdout.contains("/home/worker/.pi/agent/themes"),
+        "missing names should be skipped:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(".pi:/home/worker/.pi:z"),
+        ".pi root must never be mounted:\n{stdout}"
+    );
+    let stderr = stderr_of(out);
+    assert!(
+        stderr.contains("mounting host pi directories"),
+        "dry-run note missing:\n{stderr}"
+    );
+}
+
+#[test]
+fn no_pi_mounts_by_default_even_when_host_pi_exists() {
+    let (proj, home, bin) = sandbox_setup();
+    fs::create_dir_all(home.path().join(".pi/agent/extensions")).expect("mkdir");
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", bin.path())
+        .env("HOME", home.path())
+        .args(["up", "--dry-run"])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out.clone());
+    assert!(
+        !stdout.contains("/home/worker/.pi"),
+        "pi mounts must be off by default:\n{stdout}"
+    );
+}
+
+#[test]
+fn config_host_mount_enables_pi_mounts_without_flag() {
+    let (proj, home, bin) = sandbox_setup();
+    fs::create_dir_all(home.path().join(".pi/agent/sessions")).expect("mkdir");
+    fs::create_dir_all(proj.path().join(".ai-sandbox")).expect("mkdir");
+    fs::write(
+        proj.path().join(".ai-sandbox/config.toml"),
+        "[pi]\nhost_mount = [\"sessions\", \"extensions\"]\n",
+    )
+    .expect("write config");
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", bin.path())
+        .env("HOME", home.path())
+        .args(["up", "--dry-run"])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out.clone());
+    assert!(
+        stdout.contains(&format!(
+            "-v {}/.pi/agent/sessions:/home/worker/.pi/agent/sessions:z",
+            home.path().display()
+        )),
+        "config should enable the mount:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("/home/worker/.pi/agent/extensions"),
+        "absent name should be skipped:\n{stdout}"
+    );
+}
+
+#[test]
+fn flag_overrides_config_host_mount() {
+    let (proj, home, bin) = sandbox_setup();
+    fs::create_dir_all(home.path().join(".pi/agent/themes")).expect("mkdir");
+    fs::create_dir_all(home.path().join(".pi/agent/sessions")).expect("mkdir");
+    fs::create_dir_all(proj.path().join(".ai-sandbox")).expect("mkdir");
+    fs::write(
+        proj.path().join(".ai-sandbox/config.toml"),
+        "[pi]\nhost_mount = [\"sessions\"]\n",
+    )
+    .expect("write config");
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", bin.path())
+        .env("HOME", home.path())
+        .args(["--enable-pi-host-mount", "themes", "up", "--dry-run"])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out.clone());
+    assert!(
+        stdout.contains(&format!(
+            "-v {}/.pi/agent/themes:/home/worker/.pi/agent/themes:z",
+            home.path().display()
+        )),
+        "flag list should mount themes:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("/home/worker/.pi/agent/sessions"),
+        "non-empty flag replaces the config list:\n{stdout}"
     );
 }

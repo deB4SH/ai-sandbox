@@ -64,7 +64,8 @@ come from the image itself, so nothing in the container shadows them.
 
 Global flags: `--engine auto|podman|docker` (default `auto`: podman first, then
 docker), `--dry-run` (print resolved commands instead of executing), `--project-dir
-DIR`, `--image REF` (see below), `--secrets-file PATH` (see below).
+DIR`, `--image REF` (see below), `--secrets-file PATH` (see below), `--enable-pi-host-mount
+NAMES` (see [Host pi config](#host-pi-config)).
 
 ## Choosing the sandbox image
 
@@ -140,11 +141,14 @@ eval "$(ai-sandbox completion zsh)"
 | Host                | Container             | Purpose                          |
 |---------------------|-----------------------|----------------------------------|
 | project directory   | `/workspace`          | the code you are working on      |
+| `~/.pi/agent/<name>` (opt-in) | `/home/worker/.pi/agent/<name>` | host pi sessions/extensions/themes (see below) |
 
 That is the only mount, deliberately: the sandbox image ships pi extensions (e.g. the
-litellm provider) and config in `/home/worker/.pi`, and mounting your host `~/.pi`
-there would **shadow** them — a bind mount replaces the directory, so the image's
-extensions would disappear. `ai-sandbox` therefore never touches `~/.pi`.
+litellm provider) and config in `/home/worker/.pi`, so mounting your host `~/.pi` root
+there would **shadow** them — a bind mount replaces the directory, and the image's
+config, npm-installed extensions, and auth would disappear. `ai-sandbox` therefore
+never mounts the `.pi` root, but an opt-in flag can mount selected *subdirectories*
+of `~/.pi/agent` — see [Host pi config](#host-pi-config).
 
 Environment variables matching the allowlist below are
 forwarded into the sandbox:
@@ -164,6 +168,46 @@ engine = "auto"
 [env]
 allow = ["FOO_*", "BAR_KEY"]   # trailing * = prefix rule
 ```
+
+## Host pi config
+
+By default the sandbox uses only the pi config baked into the image. If you keep
+pi directories in your host `~/.pi/agent` (sessions, global extensions, themes),
+you can bring selected ones into the sandbox — but only as **subdirectories of
+`agent/`**, never the `.pi` root, so the image's bundled config (`settings.json`,
+npm-installed extensions such as the litellm provider, `auth.json`) is never
+shadowed:
+
+```bash
+ai-sandbox --enable-pi-host-mount "sessions,extensions,themes" up
+```
+
+Each name `N` mounts `~/.pi/agent/N` → `/home/worker/.pi/agent/N` — the paths
+are built automatically, so just list the plain directory names.
+
+Or persistently per project in `.ai-sandbox/config.toml`:
+
+```toml
+[pi]
+host_mount = ["sessions", "extensions", "themes"]
+```
+
+Details:
+
+- Off by default: with no flag and no `[pi] host_mount`, no pi host directories
+  are mounted.
+- A non-empty `--enable-pi-host-mount` list replaces the config list for that
+  invocation.
+- Missing `$HOME`, a missing `~/.pi`, or a missing individual name is skipped
+  silently; the sandbox starts as usual.
+- Names must be plain directory names (no `/`, no `..`) — anything else fails
+  fast at config load (config) or is rejected by the flag parser.
+- The `.pi` root is never mounted under any setting — do that yourself if you
+  really want to replace the image's pi config wholesale.
+
+Note: mounting `sessions` also shadows the (empty, ephemeral) sessions directory
+in the image — that is usually the point: your pi session history then survives
+between sandbox runs.
 
 ## Container user and rootless podman
 

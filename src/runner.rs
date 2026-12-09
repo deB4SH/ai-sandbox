@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result, bail};
@@ -71,6 +71,21 @@ pub fn run() -> Result<()> {
     }
 
     let (image, custom_image) = resolve_image(cli.image.as_deref(), &slug);
+    // Host pi config: opt-in mounts of ~/.pi/agent subdirectories. A
+    // non-empty flag list wins; otherwise .ai-sandbox/config.toml decides.
+    let pi_host_mount: Vec<String> = {
+        let names: Vec<String> = cli
+            .enable_pi_host_mount
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if names.is_empty() {
+            cfg.pi_host_mount.clone()
+        } else {
+            names
+        }
+    };
     // Container identity: rootless podman gets a keep-id userns mapping onto
     // the image's worker uid/gid; everywhere else the host uid/gid. A
     // user-exported SANDBOX_UID/SANDBOX_GID pair always overrides that.
@@ -84,6 +99,7 @@ pub fn run() -> Result<()> {
         custom_image,
         identity,
         secrets,
+        pi_host_mount,
     };
     ctx.dispatch(cli.command.unwrap_or(Command::Up { build: false }))
 }
@@ -92,6 +108,43 @@ pub fn run() -> Result<()> {
 /// `groupadd -g 1001 worker && useradd -u 1001 -g worker`).
 const WORKER_UID: &str = "1001";
 const WORKER_GID: &str = "1001";
+
+/// Base directory of pi's config inside the sandbox image.
+const CONTAINER_PI_BASE: &str = "/home/worker/.pi";
+
+/// Engine mount arguments for the enabled host `~/.pi/agent` directories.
+///
+/// Each `names` entry is a plain subdirectory name (e.g. `sessions`,
+/// `extensions`): for every name whose `$HOME/.pi/agent/<name>` exists as a
+/// directory, emits a `-v <host>:/home/worker/.pi/agent/<name>:z` pair.
+/// A missing `$HOME`, a missing `~/.pi`, or a missing individual directory
+/// is skipped silently. The `.pi` root is never mounted: the image ships
+/// pi config and npm-installed extensions under `/home/worker/.pi/agent`,
+/// which a root mount would shadow.
+fn pi_mount_args(names: &[String], home: Option<&Path>, container_base: &str) -> Vec<String> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let host_agent = home.join(".pi").join("agent");
+    if !host_agent.is_dir() {
+        return Vec::new();
+    }
+    let mut argv = Vec::new();
+    for name in names {
+        let host_dir = host_agent.join(name);
+        if host_dir.is_dir() {
+            argv.push("-v".to_string());
+            argv.push(format!(
+                "{}:{container_base}/agent/{name}:z",
+                host_dir.display()
+            ));
+        }
+    }
+    argv
+}
 
 /// Engine identity arguments for the sandbox container.
 ///
@@ -174,6 +227,9 @@ struct Ctx {
     /// Entries from --secrets-file / AI_SANDBOX_SECRETS_FILE, forwarded into
     /// the container regardless of the allowlist (the file is the grant).
     secrets: Vec<secrets::Secret>,
+    /// Names of ~/.pi/agent subdirectories to mount into the sandbox
+    /// (empty: no pi host mounts).
+    pi_host_mount: Vec<String>,
 }
 
 impl Ctx {
@@ -244,11 +300,24 @@ impl Ctx {
         // Container identity: rootless podman maps the host user onto the
         // image's worker uid/gid; elsewhere run as the host uid/gid.
         argv.extend(self.identity.iter().cloned());
-        // The project at /workspace. Note: the host's ~/.pi is deliberately
-        // NOT mounted — the image ships pi extensions (e.g. the litellm
-        // provider) in /home/worker/.pi, and a bind mount would shadow them.
+        // The project at /workspace.
         argv.push("-v".to_string());
         argv.push(format!("{}:/workspace:z", self.project_dir.display()));
+        // Opt-in host pi config: the enabled names resolve to
+        // $HOME/.pi/agent/<name> on the host and /home/worker/.pi/agent/<name>
+        // in the container. The .pi root is never mounted — the image ships
+        // pi config and npm-installed extensions in /home/worker/.pi/agent,
+        // and a root mount would shadow them. Missing $HOME, ~/.pi/agent, or
+        // individual names are skipped silently.
+        let pi_mounts = pi_mount_args(
+            &self.pi_host_mount,
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            CONTAINER_PI_BASE,
+        );
+        if self.dry_run && !pi_mounts.is_empty() {
+            eprintln!("ai-sandbox: mounting host pi directories into {CONTAINER_PI_BASE}/agent");
+        }
+        argv.extend(pi_mounts);
         argv.push("-w".to_string());
         argv.push("/workspace".to_string());
         // Stable HOME even when the uid is overridden; npm cache kept out of
@@ -388,6 +457,8 @@ fn shell_join(argv: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -409,6 +480,62 @@ mod tests {
         assert_eq!(strip_separator(&with), &vec!["echo".to_string()][..]);
         let without = vec!["echo".to_string(), "--flag".to_string()];
         assert_eq!(strip_separator(&without), without.as_slice());
+    }
+
+    fn subdirs() -> Vec<String> {
+        vec!["sessions".to_string(), "extensions".to_string(), "themes".to_string()]
+    }
+
+    #[test]
+    fn pi_mounts_empty_names_emit_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let host = dir.path().join(".pi/agent/extensions");
+        fs::create_dir_all(&host).expect("mkdir");
+        assert!(pi_mount_args(&[], Some(dir.path()), CONTAINER_PI_BASE).is_empty());
+    }
+
+    #[test]
+    fn pi_mounts_missing_home_or_pi_skip_silently() {
+        // No $HOME at all.
+        assert!(pi_mount_args(&subdirs(), None, CONTAINER_PI_BASE).is_empty());
+        // $HOME set but no ~/.pi there.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        assert!(pi_mount_args(&subdirs(), Some(dir.path()), CONTAINER_PI_BASE).is_empty());
+    }
+
+    #[test]
+    fn pi_mounts_existing_names_only() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ext = dir.path().join(".pi/agent/extensions");
+        fs::create_dir_all(&ext).expect("mkdir agent/extensions");
+        // sessions and themes deliberately absent.
+        let args = pi_mount_args(&subdirs(), Some(dir.path()), CONTAINER_PI_BASE);
+        assert_eq!(
+            args,
+            vec![
+                "-v".to_string(),
+                format!("{}:/home/worker/.pi/agent/extensions:z", ext.display()),
+            ]
+        );
+    }
+
+    #[test]
+    fn pi_mounts_multiple_names_in_order() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for name in ["sessions", "extensions", "themes"] {
+            fs::create_dir_all(dir.path().join(".pi/agent").join(name)).expect("mkdir");
+        }
+        let args = pi_mount_args(&subdirs(), Some(dir.path()), CONTAINER_PI_BASE);
+        assert_eq!(args.len(), 6);
+        for (i, name) in ["sessions", "extensions", "themes"].iter().enumerate() {
+            assert_eq!(args[i * 2], "-v");
+            assert!(
+                args[i * 2 + 1]
+                    .ends_with(&format!(":/home/worker/.pi/agent/{name}:z")),
+                "{}",
+                args[i * 2 + 1]
+            );
+        }
     }
 
     #[test]

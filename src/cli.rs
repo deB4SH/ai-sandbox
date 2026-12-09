@@ -36,6 +36,15 @@ pub struct Cli {
     #[arg(long, value_name = "PATH", global = true)]
     pub secrets_file: Option<PathBuf>,
 
+    /// Comma-separated list of subdirectory names under the host ~/.pi/agent
+    /// (e.g. "sessions,extensions,themes") whose sandbox counterparts
+    /// /home/worker/.pi/agent/<name> are bind-mounted into the container;
+    /// missing host directories are skipped silently.
+    /// Also settable per project via [pi] host_mount in .ai-sandbox/config.toml;
+    /// the flag wins when non-empty.
+    #[arg(long, value_name = "NAMES", value_delimiter = ',', global = true)]
+    pub enable_pi_host_mount: Vec<String>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
