@@ -5,18 +5,18 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::cli::{Cli, Command, EngineArg};
-use crate::{completions, config, engine, scaffold, secrets};
+use crate::{completions, config, engine, scaffold, scaffold_repo, secrets};
 
 /// Parse the CLI and dispatch to the requested subcommand.
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
     // Completion needs no project dir or engine: short-circuit.
-    if let Some(Command::Completion { shell }) = cli.command {
-        return completions::generate(shell);
+    if let Some(Command::Completion { shell }) = cli.command.as_ref() {
+        return completions::generate(*shell);
     }
 
-    let project_dir = match cli.project_dir {
+    let project_dir = match cli.project_dir.clone() {
         Some(dir) => dir,
         None => std::env::current_dir().context("could not determine current directory")?,
     };
@@ -25,6 +25,18 @@ pub fn run() -> Result<()> {
         .with_context(|| format!("project directory {} does not exist", project_dir.display()))?;
 
     let cfg = config::Config::load(&project_dir)?;
+
+    // Listing registry metadata is independent of image selection, secrets,
+    // and container engines. In particular, do not fast-forward the cache or
+    // require a flavor even when the invocation is non-interactive.
+    if cli.list_flavors {
+        let repository = configured_scaffold_repository(&cli, &cfg, &project_dir)?;
+        for flavor in scaffold_repo::list_flavors(&repository)? {
+            println!("{flavor}");
+        }
+        return Ok(());
+    }
+
     let engine_arg = cli.engine.or(cfg.engine).unwrap_or(EngineArg::Auto);
     let path_env = std::env::var("PATH").unwrap_or_default();
 
@@ -64,13 +76,9 @@ pub fn run() -> Result<()> {
         None => Vec::new(),
     };
 
+    scaffold::note_legacy_compose(&project_dir);
     let slug = scaffold::slug(&project_dir);
-    let report = scaffold::ensure(&project_dir)?;
-    for path in &report.created {
-        eprintln!("ai-sandbox: created {}", path.display());
-    }
-
-    let (image, custom_image) = resolve_image(cli.image.as_deref(), &slug);
+    let source = resolve_image_source(&cli, &cfg, &project_dir, &slug)?;
     // Host pi config: opt-in mounts of ~/.pi/agent subdirectories. A
     // non-empty flag list wins; otherwise .ai-sandbox/config.toml decides.
     let pi_host_mount: Vec<String> = {
@@ -95,8 +103,7 @@ pub fn run() -> Result<()> {
         project_dir,
         config: cfg,
         dry_run: cli.dry_run,
-        image,
-        custom_image,
+        source,
         identity,
         secrets,
         pi_host_mount,
@@ -189,27 +196,121 @@ fn identity_args_for(
     vec!["--user".to_string(), format!("{uid}:{gid}")]
 }
 
-/// Resolve the effective sandbox image: `--image` flag, then the
-/// `AI_SANDBOX_IMAGE` env var, then the local default. The bool reports
-/// whether the reference came from the user.
-fn resolve_image(cli_image: Option<&str>, slug: &str) -> (String, bool) {
-    let env_image = std::env::var("AI_SANDBOX_IMAGE").ok();
-    resolve_image_with(cli_image, env_image.as_deref(), slug)
+/// Resolve the configured registry using the same precedence for listing and
+/// for selecting an image.
+fn configured_scaffold_repository(
+    cli: &Cli,
+    cfg: &config::Config,
+    project_dir: &Path,
+) -> Result<String> {
+    let repository = cli
+        .scaffold_repo
+        .as_deref()
+        .or(cfg.scaffold_repository.as_deref())
+        .unwrap_or(config::DEFAULT_SCAFFOLD_REPOSITORY);
+    scaffold_repo::normalize_repository(repository, project_dir)
 }
 
-/// Pure precedence logic, split out for parallel-safe unit testing.
-fn resolve_image_with(
-    cli_image: Option<&str>,
-    env_image: Option<&str>,
+/// Resolve the image source before any build or container startup.
+fn resolve_image_source(
+    cli: &Cli,
+    cfg: &config::Config,
+    project_dir: &Path,
     slug: &str,
-) -> (String, bool) {
-    if let Some(img) = cli_image.map(str::trim).filter(|s| !s.is_empty()) {
-        return (img.to_string(), true);
+) -> Result<ImageSource> {
+    if let Some(image) = cli
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+    {
+        return Ok(ImageSource::External(image.to_string()));
     }
-    if let Some(img) = env_image.map(str::trim).filter(|s| !s.is_empty()) {
-        return (img.to_string(), true);
+
+    let explicit_scaffold = cli.scaffold_repo.is_some() || cli.flavor.is_some();
+    if !explicit_scaffold {
+        if let Some(image) = std::env::var("AI_SANDBOX_IMAGE")
+            .ok()
+            .map(|image| image.trim().to_string())
+            .filter(|image| !image.is_empty())
+        {
+            return Ok(ImageSource::External(image));
+        }
+        if scaffold::custom_dockerfile(project_dir)?.is_some() {
+            return Ok(ImageSource::Local {
+                image: format!("localhost/ai-sandbox:{slug}"),
+                directory: PathBuf::from(scaffold::SANDBOX_DIR),
+                dockerfile: PathBuf::from(scaffold::SANDBOX_DIR).join("Dockerfile"),
+            });
+        }
     }
-    (format!("localhost/ai-sandbox:{slug}"), false)
+
+    let repository = configured_scaffold_repository(cli, cfg, project_dir)?;
+    let selected = scaffold_repo::resolve(&repository, cli.flavor.as_deref())?;
+    let image = scaffold_repo::image_reference(slug, &selected);
+    Ok(ImageSource::Git { image, selected })
+}
+
+/// The three supported ways to obtain the image used by a command.
+enum ImageSource {
+    External(String),
+    Local {
+        image: String,
+        directory: PathBuf,
+        dockerfile: PathBuf,
+    },
+    Git {
+        image: String,
+        selected: scaffold_repo::Scaffold,
+    },
+}
+
+impl ImageSource {
+    fn image(&self) -> &str {
+        match self {
+            Self::External(image) | Self::Local { image, .. } | Self::Git { image, .. } => image,
+        }
+    }
+
+    fn build_argv(
+        &self,
+        resolved: &engine::Resolved,
+        no_cache: bool,
+        project_dir: &Path,
+    ) -> Result<Vec<String>> {
+        let (directory, dockerfile) = match self {
+            Self::External(_) => {
+                let directory = PathBuf::from(scaffold::SANDBOX_DIR);
+                let dockerfile = directory.join(scaffold::DOCKERFILE_NAME);
+                if !project_dir.join(&dockerfile).is_file() {
+                    bail!(
+                        "building with --image requires an existing .ai-sandbox/Dockerfile; \
+                         use up without --build to pull the prebuilt image"
+                    );
+                }
+                (directory, dockerfile)
+            }
+            Self::Local {
+                directory,
+                dockerfile,
+                ..
+            } => (directory.clone(), dockerfile.clone()),
+            Self::Git { selected, .. } => (
+                selected.flavor_dir.clone(),
+                selected.flavor_dir.join("Dockerfile"),
+            ),
+        };
+        let mut argv = vec![resolved.engine.binary().to_string(), "build".to_string()];
+        if no_cache {
+            argv.push("--no-cache".to_string());
+        }
+        argv.push("-t".to_string());
+        argv.push(self.image().to_string());
+        argv.push("-f".to_string());
+        argv.push(dockerfile.to_string_lossy().into_owned());
+        argv.push(directory.to_string_lossy().into_owned());
+        Ok(argv)
+    }
 }
 
 struct Ctx {
@@ -217,11 +318,8 @@ struct Ctx {
     project_dir: PathBuf,
     config: config::Config,
     dry_run: bool,
-    /// Effective sandbox image reference.
-    image: String,
-    /// Whether the reference came from the user (--image or AI_SANDBOX_IMAGE),
-    /// in which case `up` pulls it when missing instead of building.
-    custom_image: bool,
+    /// Effective image source and its build/pull behavior.
+    source: ImageSource,
     /// Engine identity arguments (`--userns keep-id:...` or `--user uid:gid`).
     identity: Vec<String>,
     /// Entries from --secrets-file / AI_SANDBOX_SECRETS_FILE, forwarded into
@@ -245,6 +343,9 @@ impl Ctx {
         }
         let mut cmd = ProcessCommand::new(&argv[0]);
         cmd.args(&argv[1..]);
+        // Local scaffold paths are project-relative; keep engine commands
+        // anchored there even when --project-dir differs from the cwd.
+        cmd.current_dir(&self.project_dir);
         for secret in &self.secrets {
             cmd.env(&secret.name, &secret.value);
         }
@@ -283,10 +384,7 @@ impl Ctx {
         if self.dry_run {
             let names = self.forwarded_env();
             if !names.is_empty() {
-                eprintln!(
-                    "ai-sandbox: will forward env vars: {}",
-                    names.join(", ")
-                );
+                eprintln!("ai-sandbox: will forward env vars: {}", names.join(", "));
             }
         }
         let mut argv = vec![
@@ -340,27 +438,15 @@ impl Ctx {
             argv.push("--entrypoint".to_string());
             argv.push(ep.to_string());
         }
-        argv.push(self.image.clone());
+        argv.push(self.source.image().to_string());
         argv.extend(cmd.iter().cloned());
         argv
     }
 
-    /// `engine build` argv for the sandbox image: the scaffolded Dockerfile,
-    /// built from the `.ai-sandbox/` context.
-    fn build_argv(&self, no_cache: bool) -> Vec<String> {
-        let mut argv = vec![
-            self.resolved.engine.binary().to_string(),
-            "build".to_string(),
-        ];
-        if no_cache {
-            argv.push("--no-cache".to_string());
-        }
-        argv.push("-t".to_string());
-        argv.push(self.image.clone());
-        argv.push("-f".to_string());
-        argv.push(format!("{}/Dockerfile", scaffold::SANDBOX_DIR));
-        argv.push(scaffold::SANDBOX_DIR.to_string());
-        argv
+    /// `engine build` argv for the selected local or Git scaffold.
+    fn build_argv(&self, no_cache: bool) -> Result<Vec<String>> {
+        self.source
+            .build_argv(&self.resolved, no_cache, &self.project_dir)
     }
 
     fn dispatch(self, command: Command) -> Result<()> {
@@ -385,28 +471,37 @@ impl Ctx {
     /// Build or pull as needed so the sandbox image is available locally.
     fn ensure_image(&self, force_build: bool) -> Result<()> {
         let path_env = std::env::var("PATH").unwrap_or_default();
-        let exists = engine::image_exists(&self.resolved, &self.image, &path_env);
-        if force_build || (!self.custom_image && !exists) {
-            self.exec(&self.build_argv(false))?;
-        } else if self.custom_image && !exists {
-            // Registry/prebuilt image not present locally: pull instead of build.
-            let argv = [
-                self.resolved.engine.binary().to_string(),
-                "pull".to_string(),
-                self.image.clone(),
-            ];
-            self.exec(&argv)?;
-        } else if self.dry_run {
-            eprintln!(
-                "ai-sandbox: image {} available; skipping build/pull",
-                self.image
-            );
+        let image = self.source.image().to_string();
+        let exists = engine::image_exists(&self.resolved, &image, &path_env);
+        match &self.source {
+            ImageSource::External(_) => {
+                if force_build {
+                    // Preserve the legacy explicit-build escape hatch: build
+                    // an existing local Dockerfile under the requested tag.
+                    self.exec(&self.build_argv(false)?)?;
+                } else if !exists {
+                    let argv = [
+                        self.resolved.engine.binary().to_string(),
+                        "pull".to_string(),
+                        image.clone(),
+                    ];
+                    self.exec(&argv)?;
+                }
+            }
+            ImageSource::Local { .. } | ImageSource::Git { .. } => {
+                if force_build || !exists {
+                    self.exec(&self.build_argv(false)?)?;
+                }
+            }
+        }
+        if self.dry_run && exists && !force_build {
+            eprintln!("ai-sandbox: image {image} available; skipping build/pull");
         }
         Ok(())
     }
 
     fn build(&self, no_cache: bool) -> Result<()> {
-        self.exec(&self.build_argv(no_cache))
+        self.exec(&self.build_argv(no_cache)?)
     }
 
     /// Drop into an interactive shell in an ephemeral container: same mounts
@@ -442,10 +537,9 @@ fn strip_separator(cmd: &[String]) -> &[String] {
 fn shell_join(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| {
-            if arg
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '\\' | '*' | '?' | '['))
-            {
+            if arg.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '\\' | '*' | '?' | '[')
+            }) {
                 format!("'{}'", arg.replace('\'', "'\\''"))
             } else {
                 arg.clone()
@@ -483,7 +577,11 @@ mod tests {
     }
 
     fn subdirs() -> Vec<String> {
-        vec!["sessions".to_string(), "extensions".to_string(), "themes".to_string()]
+        vec![
+            "sessions".to_string(),
+            "extensions".to_string(),
+            "themes".to_string(),
+        ]
     }
 
     #[test]
@@ -530,52 +628,11 @@ mod tests {
         for (i, name) in ["sessions", "extensions", "themes"].iter().enumerate() {
             assert_eq!(args[i * 2], "-v");
             assert!(
-                args[i * 2 + 1]
-                    .ends_with(&format!(":/home/worker/.pi/agent/{name}:z")),
+                args[i * 2 + 1].ends_with(&format!(":/home/worker/.pi/agent/{name}:z")),
                 "{}",
                 args[i * 2 + 1]
             );
         }
-    }
-
-    #[test]
-    fn image_precedence_flag_over_env_over_default() {
-        // Flag wins over env.
-        assert_eq!(
-            resolve_image_with(
-                Some("flag.example/img:1"),
-                Some("env.example/img:2"),
-                "proj"
-            ),
-            ("flag.example/img:1".to_string(), true)
-        );
-        // Env wins over default.
-        assert_eq!(
-            resolve_image_with(None, Some("env.example/img:2"), "proj"),
-            ("env.example/img:2".to_string(), true)
-        );
-        // Neither: local default, not custom.
-        assert_eq!(
-            resolve_image_with(None, None, "proj"),
-            ("localhost/ai-sandbox:proj".to_string(), false)
-        );
-        // Blank values are treated as unset.
-        assert_eq!(
-            resolve_image_with(Some("  "), Some(""), "proj"),
-            ("localhost/ai-sandbox:proj".to_string(), false)
-        );
-        // Surrounding whitespace is trimmed.
-        assert_eq!(
-            resolve_image_with(
-                Some(" rm.macslabs.de/containerimages/pi-mage:0.1.3 "),
-                None,
-                "proj"
-            ),
-            (
-                "rm.macslabs.de/containerimages/pi-mage:0.1.3".to_string(),
-                true
-            )
-        );
     }
 
     #[test]

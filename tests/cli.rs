@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command as ProcessCommand;
 
 use assert_cmd::Command;
 use tempfile::TempDir;
@@ -14,7 +15,75 @@ fn stub(dir: &Path, name: &str, body: &str) {
 }
 
 fn ai_sandbox() -> Command {
-    Command::cargo_bin("ai-sandbox").expect("binary built")
+    let mut command = Command::cargo_bin("ai-sandbox").expect("binary built");
+    // Keep unrelated CLI tests isolated from the network and real Git cache.
+    // Tests for Git scaffolds explicitly remove this override.
+    command.env("AI_SANDBOX_IMAGE", "test.invalid/default:latest");
+    command
+}
+
+fn use_custom_dockerfile(proj: &TempDir) {
+    fs::create_dir_all(proj.path().join(".ai-sandbox")).expect("mkdir");
+    fs::write(
+        proj.path().join(".ai-sandbox/Dockerfile"),
+        "FROM scratch\n# custom test\n",
+    )
+    .expect("write custom Dockerfile");
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn make_scaffold_repo() -> TempDir {
+    let repo = TempDir::new().expect("tempdir");
+    fs::create_dir_all(repo.path().join("generic")).expect("mkdir flavor");
+    fs::create_dir_all(repo.path().join("generic-litellm")).expect("mkdir flavor");
+    fs::write(
+        repo.path().join("index.yaml"),
+        "schema: 1\nfolders:\n  generic:\n    sha: \"old-sha\"\n    files: 1\n  generic-litellm:\n    sha: \"other-sha\"\n    files: 1\n",
+    )
+    .expect("write index");
+    fs::write(repo.path().join("generic/Dockerfile"), "FROM scratch\n").expect("write Dockerfile");
+    fs::write(
+        repo.path().join("generic-litellm/Dockerfile"),
+        "FROM scratch\n",
+    )
+    .expect("write Dockerfile");
+    git(repo.path(), &["init", "-b", "development"]);
+    git(repo.path(), &["add", "."]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    );
+    repo
+}
+
+fn test_path(bin: &Path) -> String {
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
 }
 
 fn stdout_of(assert: std::process::Output) -> String {
@@ -47,6 +116,9 @@ fn help_lists_subcommands_and_flags() {
         "--dry-run",
         "--project-dir",
         "--image",
+        "--scaffold-repo",
+        "--flavor",
+        "--list-flavors",
         "--secrets-file",
         "--enable-pi-host-mount",
     ] {
@@ -92,16 +164,18 @@ fn completion_emits_scripts_without_engine() {
 }
 
 #[test]
-fn dry_run_up_scaffolds_and_prints_run_command() {
+fn dry_run_up_uses_custom_dockerfile_and_prints_run_command() {
     let proj = TempDir::new().expect("tempdir");
     let home = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
     stub(bin.path(), "podman", "exit 0");
+    use_custom_dockerfile(&proj);
 
     let out = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
         .env("HOME", home.path())
+        .env_remove("AI_SANDBOX_IMAGE")
         .args(["up", "--dry-run"])
         .output()
         .expect("run");
@@ -127,19 +201,16 @@ fn dry_run_up_scaffolds_and_prints_run_command() {
         "default image tag missing:\n{stdout}"
     );
 
-    // Scaffold: Dockerfile only — compose.yaml is no longer generated.
+    // A modified legacy Dockerfile remains a local build fallback and is
+    // never overwritten by the Git-backed implementation.
     let dockerfile_path = proj.path().join(".ai-sandbox/Dockerfile");
-    assert!(dockerfile_path.is_file(), "Dockerfile not scaffolded");
+    assert!(dockerfile_path.is_file(), "custom Dockerfile missing");
     assert!(
         !proj.path().join(".ai-sandbox/compose.yaml").exists(),
         "compose.yaml should no longer be scaffolded"
     );
     let dockerfile = fs::read_to_string(&dockerfile_path).expect("read Dockerfile");
-    assert!(dockerfile.contains("ENTRYPOINT [\"pi\"]"), "{dockerfile}");
-    assert!(
-        dockerfile.contains("deB4SH/pi-mage"),
-        "provenance header missing"
-    );
+    assert_eq!(dockerfile, "FROM scratch\n# custom test\n");
 }
 
 #[test]
@@ -147,11 +218,13 @@ fn dry_run_never_overwrites_customized_scaffold() {
     let proj = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
     stub(bin.path(), "podman", "exit 0");
+    use_custom_dockerfile(&proj);
 
     let args = ["up", "--dry-run"];
     let first = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
+        .env_remove("AI_SANDBOX_IMAGE")
         .args(args)
         .output()
         .expect("run");
@@ -163,6 +236,7 @@ fn dry_run_never_overwrites_customized_scaffold() {
     let second = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
+        .env_remove("AI_SANDBOX_IMAGE")
         .args(args)
         .output()
         .expect("rerun");
@@ -285,6 +359,136 @@ fn stub_engine_image_missing(dir: &Path) {
 }
 
 #[test]
+fn list_flavors_uses_configured_repository_without_engine() {
+    let repo = make_scaffold_repo();
+    let proj = TempDir::new().expect("tempdir");
+    let home = TempDir::new().expect("tempdir");
+    let cache = TempDir::new().expect("tempdir");
+    let bin = TempDir::new().expect("tempdir");
+    stub(
+        bin.path(),
+        "docker",
+        "echo engine should not run >&2\nexit 97",
+    );
+    fs::create_dir_all(proj.path().join(".ai-sandbox")).expect("mkdir");
+    let config_path = proj.path().join(".ai-sandbox/config.toml");
+    fs::write(
+        &config_path,
+        format!("[scaffold]\nrepository = \"{}\"\n", repo.path().display()),
+    )
+    .expect("write config");
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", test_path(bin.path()))
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", cache.path())
+        .env_remove("AI_SANDBOX_IMAGE")
+        .args(["--engine", "docker", "--list-flavors"])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out.clone()));
+    assert_eq!(stdout_of(out), "generic\ngeneric-litellm\n");
+
+    // An explicit repository override wins over the project configuration.
+    fs::write(
+        &config_path,
+        "[scaffold]\nrepository = \"/missing/scaffold-registry\"\n",
+    )
+    .expect("write invalid config");
+    let repository = repo.path().to_string_lossy().into_owned();
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", test_path(bin.path()))
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", cache.path())
+        .env_remove("AI_SANDBOX_IMAGE")
+        .args([
+            "--scaffold-repo",
+            repository.as_str(),
+            "--engine",
+            "docker",
+            "--list-flavors",
+        ])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out.clone()));
+    assert_eq!(stdout_of(out), "generic\ngeneric-litellm\n");
+}
+
+#[test]
+fn git_scaffold_builds_selected_flavor() {
+    let repo = make_scaffold_repo();
+    let proj = TempDir::new().expect("tempdir");
+    let home = TempDir::new().expect("tempdir");
+    let cache = TempDir::new().expect("tempdir");
+    let bin = TempDir::new().expect("tempdir");
+    stub(
+        bin.path(),
+        "podman",
+        "if [ \"$1\" = image ]; then exit 1; fi\nif [ \"$1\" = info ]; then echo false; fi\nexit 0",
+    );
+    let repository = repo.path().to_string_lossy().into_owned();
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", test_path(bin.path()))
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", cache.path())
+        .env_remove("AI_SANDBOX_IMAGE")
+        .args([
+            "--scaffold-repo",
+            &repository,
+            "--flavor",
+            "generic",
+            "up",
+            "--dry-run",
+        ])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out);
+    assert!(stdout.contains("podman build"), "stdout:\n{stdout}");
+    assert!(stdout.contains("/generic/Dockerfile"), "stdout:\n{stdout}");
+    assert!(
+        order_of(&stdout, "podman build", "podman run"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        !proj.path().join(".ai-sandbox/Dockerfile").exists(),
+        "Git mode must not generate a legacy Dockerfile"
+    );
+}
+
+#[test]
+fn project_scaffold_config_selects_repository() {
+    let repo = make_scaffold_repo();
+    let proj = TempDir::new().expect("tempdir");
+    let home = TempDir::new().expect("tempdir");
+    let cache = TempDir::new().expect("tempdir");
+    let bin = TempDir::new().expect("tempdir");
+    stub(bin.path(), "podman", "exit 0");
+    fs::create_dir_all(proj.path().join(".ai-sandbox")).expect("mkdir");
+    fs::write(
+        proj.path().join(".ai-sandbox/config.toml"),
+        format!("[scaffold]\nrepository = \"{}\"\n", repo.path().display()),
+    )
+    .expect("write config");
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", test_path(bin.path()))
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", cache.path())
+        .env_remove("AI_SANDBOX_IMAGE")
+        .args(["--flavor", "generic", "build", "--dry-run"])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
+    assert!(stdout_of(out).contains("/generic/Dockerfile"));
+}
+
+#[test]
 fn custom_image_flag_pulls_when_not_local() {
     let proj = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
@@ -310,6 +514,10 @@ fn custom_image_flag_pulls_when_not_local() {
     assert!(
         !stdout.contains("build"),
         "unexpected local build:\n{stdout}"
+    );
+    assert!(
+        !proj.path().join(".ai-sandbox/Dockerfile").exists(),
+        "explicit image must bypass scaffold generation"
     );
 }
 
@@ -338,14 +546,16 @@ fn image_env_var_pulls_when_not_local() {
 }
 
 #[test]
-fn default_image_builds_when_missing() {
+fn local_dockerfile_builds_when_missing() {
     let proj = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
     stub_engine_image_missing(bin.path());
+    use_custom_dockerfile(&proj);
 
     let out = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
+        .env_remove("AI_SANDBOX_IMAGE")
         .args(["up", "--dry-run"])
         .output()
         .expect("run");
@@ -391,14 +601,16 @@ fn custom_image_skips_build_when_present_locally() {
 }
 
 #[test]
-fn build_subcommand_uses_scaffolded_dockerfile() {
+fn build_subcommand_uses_custom_dockerfile() {
     let proj = TempDir::new().expect("tempdir");
     let bin = TempDir::new().expect("tempdir");
     stub(bin.path(), "podman", "exit 0");
+    use_custom_dockerfile(&proj);
 
     let out = ai_sandbox()
         .current_dir(proj.path())
         .env("PATH", bin.path())
+        .env_remove("AI_SANDBOX_IMAGE")
         .args(["build", "--no-cache", "--dry-run"])
         .output()
         .expect("run");
@@ -412,6 +624,42 @@ fn build_subcommand_uses_scaffolded_dockerfile() {
         stdout.contains("-f .ai-sandbox/Dockerfile .ai-sandbox"),
         "stdout:\n{stdout}"
     );
+}
+
+#[test]
+fn explicit_image_up_build_uses_existing_local_dockerfile() {
+    let proj = TempDir::new().expect("tempdir");
+    let bin = TempDir::new().expect("tempdir");
+    stub_engine_image_missing(bin.path());
+    use_custom_dockerfile(&proj);
+
+    let out = ai_sandbox()
+        .current_dir(proj.path())
+        .env("PATH", bin.path())
+        .args([
+            "up",
+            "--build",
+            "--dry-run",
+            "--image",
+            "example.test/custom:latest",
+        ])
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "{}", stderr_of(out));
+    let stdout = stdout_of(out);
+    assert!(
+        order_of(&stdout, "podman build", "podman run"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("-t example.test/custom:latest"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("-f .ai-sandbox/Dockerfile .ai-sandbox"),
+        "stdout:\n{stdout}"
+    );
+    assert!(!stdout.contains("pull"), "stdout:\n{stdout}");
 }
 
 /// Stub podman that reports rootless-ness via `podman info`, confirms the

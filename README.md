@@ -7,13 +7,16 @@ On every run `ai-sandbox` detects the container CLI on your system and logs what
 found to the console. It then starts an **ephemeral** sandbox container — your project
 is mounted at `/workspace` and the container is removed as soon as the session ends —
 and connects to it, so you land straight in the [pi coding agent](https://github.com/earendil-works/pi)
-TUI. On first use it scaffolds `.ai-sandbox/Dockerfile` (the pi-mage Dockerfile,
-vendored and embedded in the binary) for building the sandbox image locally.
+TUI. By default it resolves a prepared sandbox image from a Git repository of
+scaffold flavors; the repository is cached on the host and no project Dockerfile
+is generated automatically.
 
 ## Requirements
 
 - [podman](https://podman.io) or [docker](https://docker.com) CLI on PATH.
-- A real terminal (the sandbox attaches to your TTY so the pi TUI works).
+- [Git](https://git-scm.com) CLI on PATH for Git-backed scaffolds (the default).
+- A real terminal for interactive flavor selection and the sandbox TUI. Use
+  `--flavor NAME` for non-interactive invocations.
 - Rust toolchain (only to build from source).
 
 No compose backend, no Docker-API socket, no daemon management: `ai-sandbox` drives
@@ -36,7 +39,8 @@ If neither CLI is found it stops with an error before touching your project.
 cargo install --path .   # or: cargo build --release
 
 cd my-project
-ai-sandbox up            # ensure image, start an ephemeral container, attach to the pi TUI
+ai-sandbox up            # choose a scaffold flavor, ensure image, attach to pi
+ai-sandbox --flavor generic up  # non-interactive flavor selection
 ```
 
 Commands:
@@ -46,6 +50,7 @@ ai-sandbox up [--build]        # ensure image, start an ephemeral container atta
 ai-sandbox build [--no-cache]  # (re)build the sandbox image
 ai-sandbox shell               # ephemeral container with a bash shell instead of pi
 ai-sandbox run -- <cmd>...     # one-shot <cmd> in an ephemeral container
+ai-sandbox --list-flavors      # list configured registry flavors, without a container
 ai-sandbox completion <shell>  # bash | zsh | fish | elvish | powershell
 ```
 
@@ -64,24 +69,79 @@ come from the image itself, so nothing in the container shadows them.
 
 Global flags: `--engine auto|podman|docker` (default `auto`: podman first, then
 docker), `--dry-run` (print resolved commands instead of executing), `--project-dir
-DIR`, `--image REF` (see below), `--secrets-file PATH` (see below), `--enable-pi-host-mount
-NAMES` (see [Host pi config](#host-pi-config)).
+DIR`, `--image REF`, `--scaffold-repo URL`, `--flavor NAME`, `--list-flavors`
+(see below), `--secrets-file PATH` (see below), and `--enable-pi-host-mount NAMES` (see
+[Host pi config](#host-pi-config)).
 
 ## Choosing the sandbox image
 
-By default the image is built from the scaffolded Dockerfile and tagged
-`localhost/ai-sandbox:<project>`. To run a prebuilt image — for example from your own
-registry:
+The default image source is the
+[ai-sandbox-scaffolds](https://git.macslabs.de/Public/ai-sandbox-scaffolds)
+Git repository. Its `index.yaml` lists flavors and their content SHAs; each
+flavor is a subdirectory containing at least a `Dockerfile` and any additional
+files needed as its build context.
 
-```bash
-ai-sandbox --image rm.macslabs.de/containerimages/pi-mage:0.1.3 up
-# or persistently for every invocation:
-export AI_SANDBOX_IMAGE=rm.macslabs.de/containerimages/pi-mage:0.1.3
+Set a project default in `.ai-sandbox/config.toml`:
+
+```toml
+[scaffold]
+repository = "https://git.macslabs.de/Public/ai-sandbox-scaffolds"
 ```
 
-Precedence: `--image` > `AI_SANDBOX_IMAGE` > local default. With a custom image
-reference, `up` pulls it when it is not present locally instead of building; `--build`
-still builds from the local Dockerfile.
+Or override it for one invocation. Relative repository paths are resolved from
+the project directory:
+
+```bash
+ai-sandbox --scaffold-repo /path/to/scaffolds --flavor generic up
+```
+
+To inspect the registry without selecting an image or starting a container,
+use `ai-sandbox --list-flavors`. It prints one flavor name per line from the
+currently fetched `index.yaml`, honors the same repository override and
+configuration, and does not fast-forward the cache. It conflicts with
+`--image` and `--flavor`.
+
+Repository precedence is `--scaffold-repo` > `[scaffold].repository` > the
+built-in repository above. `--flavor NAME` skips the flavor menu. Without it,
+`up`, `shell`, `run`, and `build` show a numbered menu before starting a
+container; non-interactive invocations must supply `--flavor`.
+
+The complete image-source precedence is:
+
+1. Explicit `--image REF`.
+2. `AI_SANDBOX_IMAGE`, unless an explicit scaffold-selection flag is present.
+3. Explicit `--scaffold-repo` or `--flavor`, which forces Git-backed mode.
+4. A modified `.ai-sandbox/Dockerfile`, used as the legacy local build fallback.
+5. The configured or built-in Git scaffold repository.
+
+`--image` and the two scaffold-selection flags conflict. With an external image
+reference, `up` pulls it when it is not present locally instead of building. An
+existing local Dockerfile can still be explicitly built with `build` or
+`up --build`; without one, use `up` without `--build` to pull the image.
+
+### Flavor cache and updates
+
+Repositories are cloned into
+`${XDG_CACHE_HOME:-$HOME/.cache}/ai-sandbox/scaffolds/`, with a hash of the
+repository location providing a collision-safe cache key. Later invocations
+fetch the remote default branch without changing the checkout and compare the
+cached and fetched `index.yaml` SHAs.
+
+If the selected flavor changed, ai-sandbox asks before fast-forwarding the
+cache. Accepting uses the new content; declining keeps the cached flavor when
+it is available. Non-interactive mode never fast-forwards automatically: it
+uses an available cached flavor or asks you to rerun interactively. Git-built
+image tags include the project, flavor, and flavor SHA so updated content does
+not reuse a stale image. The selected flavor directory is the Docker build
+context.
+
+### Legacy Dockerfile migration
+
+ai-sandbox never overwrites or deletes an existing `.ai-sandbox/Dockerfile`.
+A modified file remains a local fallback. A file exactly matching the old
+embedded `assets/pi-mage.Dockerfile` is recognized as legacy generated output,
+not as a customization, and is migrated to Git-backed selection. The embedded
+copy is retained only as that signature; it is no longer written on first use.
 
 ## Secrets file
 
@@ -117,7 +177,7 @@ Details:
   and passed as name-only `-e NAME` flags; they never appear in the engine's argv
   and are never written to disk. `--dry-run` lists names only.
 - Relative paths resolve against the project directory. A missing file or a
-  malformed line fails fast (with the line number) before anything is scaffolded.
+  malformed line fails fast (with the line number) before image resolution.
 - Keep the file `chmod 600` and out of version control; treat it like an SSH key.
 
 ## Shell completion
@@ -236,10 +296,13 @@ If files created inside the sandbox come back root- or nobody-owned, adjust your
 
 ## The scaffold
 
-The scaffold is never overwritten: edit `.ai-sandbox/Dockerfile` freely and
-`ai-sandbox` will keep using your version. Delete `.ai-sandbox/` to regenerate
-defaults. Older versions of `ai-sandbox` also generated a `compose.yaml`; it is no
-longer used — if you find one, it is safe to delete (the CLI prints a note).
+Git flavors are cached outside the project and are never overwritten in your
+project. To use a custom local image instead, edit or create
+`.ai-sandbox/Dockerfile`; a modified file is kept and used as the fallback
+unless an explicit image or scaffold-selection flag takes precedence. There is
+no automatic regeneration step. Older versions also generated a `compose.yaml`;
+it is no longer used — if you find one, it is safe to delete (the CLI prints a
+note).
 
 ## Troubleshooting
 
@@ -258,7 +321,8 @@ See [Container user and rootless podman](#container-user-and-rootless-podman).
 
 ## Attribution
 
-The sandbox `Dockerfile` is vendored from
-[deB4SH/pi-mage](https://github.com/deB4SH/pi-mage) (fetched 2026-12-06) and embedded
-in this binary; the copy written into your project carries the same provenance
-header. The upstream repository does not include a LICENSE file.
+The legacy sandbox `Dockerfile` is vendored from
+[deB4SH/pi-mage](https://github.com/deB4SH/pi-mage) (fetched 2026-12-06) and
+retained in this binary to recognize old generated files. Current default
+scaffolds come from the Git repository above. The upstream repository does not
+include a LICENSE file.

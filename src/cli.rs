@@ -24,10 +24,22 @@ pub struct Cli {
     #[arg(long, value_name = "DIR", global = true)]
     pub project_dir: Option<PathBuf>,
 
-    /// Sandbox image reference (default: localhost/ai-sandbox:<project-slug>)
+    /// Sandbox image reference; bypasses Git scaffold selection
     /// Environment: AI_SANDBOX_IMAGE
     #[arg(long, value_name = "IMAGE", global = true)]
     pub image: Option<String>,
+
+    /// Git repository containing sandbox scaffold flavors
+    #[arg(long, global = true, value_name = "URL", conflicts_with = "image")]
+    pub scaffold_repo: Option<String>,
+
+    /// Scaffold flavor to use without interactive selection
+    #[arg(long, global = true, value_name = "NAME", conflicts_with = "image")]
+    pub flavor: Option<String>,
+
+    /// List all flavors in the configured scaffold registry and exit
+    #[arg(long, global = true, conflicts_with_all = ["image", "flavor"])]
+    pub list_flavors: bool,
 
     /// Dotenv-style secrets file (KEY=VALUE) whose entries are forwarded into
     /// the container as environment variables; values are never written to disk.

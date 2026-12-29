@@ -7,6 +7,9 @@ use serde::Deserialize;
 use crate::cli::EngineArg;
 use crate::scaffold::SANDBOX_DIR;
 
+/// Default Git repository used when no project or CLI override is configured.
+pub const DEFAULT_SCAFFOLD_REPOSITORY: &str = "https://git.macslabs.de/Public/ai-sandbox-scaffolds";
+
 /// Default env-var allowlist forwarded into the sandbox.
 ///
 /// Entries ending in `*` are prefix rules; all others are exact names.
@@ -26,6 +29,8 @@ const DEFAULT_PI_HOST_MOUNT: &[&str] = &[];
 #[derive(Debug)]
 pub struct Config {
     pub engine: Option<EngineArg>,
+    /// Default Git scaffold repository from `.ai-sandbox/config.toml`.
+    pub scaffold_repository: Option<String>,
     /// Merged allowlist: defaults plus any `.ai-sandbox/config.toml` extras.
     pub env_allow: Vec<String>,
     /// Names of `~/.pi/agent` subdirectories (e.g. `sessions`, `extensions`)
@@ -37,8 +42,14 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 struct ConfigFile {
     engine: Option<String>,
+    scaffold: Option<ScaffoldSection>,
     env: Option<EnvSection>,
     pi: Option<PiSection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScaffoldSection {
+    repository: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,8 +69,12 @@ impl Config {
     pub fn load(project_dir: &Path) -> Result<Config> {
         let mut cfg = Config {
             engine: None,
+            scaffold_repository: None,
             env_allow: DEFAULT_ENV_ALLOW.iter().map(|s| s.to_string()).collect(),
-            pi_host_mount: DEFAULT_PI_HOST_MOUNT.iter().map(|s| s.to_string()).collect(),
+            pi_host_mount: DEFAULT_PI_HOST_MOUNT
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         };
         let path = project_dir.join(SANDBOX_DIR).join("config.toml");
         if path.is_file() {
@@ -69,6 +84,16 @@ impl Config {
                 .with_context(|| format!("invalid TOML in {}", path.display()))?;
             if let Some(engine) = parsed.engine {
                 cfg.engine = Some(parse_engine(&engine)?);
+            }
+            if let Some(repository) = parsed.scaffold.and_then(|scaffold| scaffold.repository) {
+                let repository = repository.trim();
+                if repository.is_empty() {
+                    bail!(
+                        "invalid scaffold repository in {} (expected a non-empty URL or path)",
+                        path.display()
+                    );
+                }
+                cfg.scaffold_repository = Some(repository.to_string());
             }
             if let Some(allow) = parsed.env.and_then(|env| env.allow) {
                 cfg.env_allow.extend(allow);
@@ -108,7 +133,10 @@ fn parse_pi_host_mount(entries: &[String], path: &Path) -> Result<Vec<String>> {
             );
         }
         if trimmed == "." || trimmed == ".." {
-            bail!("invalid pi host-mount name `{trimmed}` in {}", path.display());
+            bail!(
+                "invalid pi host-mount name `{trimmed}` in {}",
+                path.display()
+            );
         }
         out.push(trimmed.to_string());
     }
@@ -167,6 +195,46 @@ mod tests {
         assert!(cfg.env_allowed("BAR_KEY"));
         assert!(cfg.env_allowed("ANTHROPIC_API_KEY")); // defaults kept
         assert!(!cfg.env_allowed("BAZ"));
+    }
+
+    #[test]
+    fn scaffold_repository_defaults_to_unset() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = Config::load(dir.path()).expect("load");
+        assert_eq!(cfg.scaffold_repository, None);
+        assert_eq!(
+            DEFAULT_SCAFFOLD_REPOSITORY,
+            "https://git.macslabs.de/Public/ai-sandbox-scaffolds"
+        );
+    }
+
+    #[test]
+    fn scaffold_repository_is_loaded_from_project_config() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join(SANDBOX_DIR)).expect("mkdir");
+        fs::write(
+            dir.path().join(SANDBOX_DIR).join("config.toml"),
+            "[scaffold]\nrepository = \"/tmp/example-scaffolds\"\n",
+        )
+        .expect("write");
+        let cfg = Config::load(dir.path()).expect("load");
+        assert_eq!(
+            cfg.scaffold_repository.as_deref(),
+            Some("/tmp/example-scaffolds")
+        );
+    }
+
+    #[test]
+    fn blank_scaffold_repository_errors() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join(SANDBOX_DIR)).expect("mkdir");
+        fs::write(
+            dir.path().join(SANDBOX_DIR).join("config.toml"),
+            "[scaffold]\nrepository = \"  \"\n",
+        )
+        .expect("write");
+        let err = Config::load(dir.path()).expect_err("should fail");
+        assert!(err.to_string().contains("invalid scaffold repository"));
     }
 
     #[test]
